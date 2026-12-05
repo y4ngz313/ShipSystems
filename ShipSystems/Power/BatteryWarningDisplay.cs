@@ -2,9 +2,6 @@ using System;
 using System.Collections.Generic;
 using TMPro;
 using UnityEngine;
-using UnityEngine.UI;
-using UnityEngine.Rendering;
-using UnityEngine.Rendering.HighDefinition;
 using Y4NGZCompany.Core.Compat;
 using Y4NGZCompany.ShipSystems.Fuel;
 using Y4NGZCompany.ShipSystems.Rendering;
@@ -19,11 +16,7 @@ namespace Y4NGZCompany.ShipSystems.Power
         private readonly List<MonitorLease> _leases = new List<MonitorLease>();
         private readonly List<GeneralImprovementsMonitorPropertyBlock> _screens = new List<GeneralImprovementsMonitorPropertyBlock>();
         private readonly int _ownerToken = GeneralImprovementsMonitorPropertyBlock.NextOwnerToken();
-        private GameObject _rigRoot;
-        private Camera _rigCamera;
-        private Canvas _canvas;
-        private RenderTexture _renderTexture;
-        private TextMeshProUGUI _rigText;
+        private readonly OffscreenTextRig _rig = new OffscreenTextRig("BatteryWarning", OffscreenRigSlot.BatteryWarning, RenderWidth, RenderHeight);
         private float _until, _nextBind;
         private string _message;
 
@@ -32,7 +25,7 @@ namespace Y4NGZCompany.ShipSystems.Power
             _until = Time.unscaledTime + 1.5f;
             _message = critical ? "WARNING\n<size=55%>BATTERY CRITICAL</size>" : "WARNING\n<size=55%>BATTERY UNDER ATTACK</size>";
             EnsureRig();
-            if (_rigText.text != _message) { _rigText.text = _message; RenderNow(); }
+            if (_rig.Text.text != _message) { _rig.Text.text = _message; _rig.Render(); }
             if (_leases.Count == 0)
             {
                 // Claim every overlapping logical surface so the old owner releases before
@@ -84,7 +77,7 @@ namespace Y4NGZCompany.ShipSystems.Power
                     foreach (var screen in found) _screens.Add(new GeneralImprovementsMonitorPropertyBlock(screen.renderer,screen.index,_ownerToken));
                 }
             }
-            foreach (var screen in _screens) screen.Apply(_renderTexture, Vector2.one, Vector2.zero);
+            foreach (var screen in _screens) screen.Apply(_rig.Texture, Vector2.one, Vector2.zero);
         }
 
         private void ReleaseScreens() { foreach (var screen in _screens) screen.Release(); _screens.Clear(); }
@@ -94,146 +87,19 @@ namespace Y4NGZCompany.ShipSystems.Power
             foreach (var lease in _leases) MonitorArbiter.Release(lease);
             _leases.Clear(); _until = 0; _nextBind = 0;
         }
-        internal void Destroy() { Stop(); DestroyRig(); }
+        internal void Destroy() { Stop(); _rig.Destroy(); }
 
-        private void RenderNow()
-        {
-            if (_rigCamera == null || _canvas == null) return;
-            _canvas.enabled = true;
-            try
-            {
-                Canvas.ForceUpdateCanvases();
-                _rigText?.ForceMeshUpdate(true, true);
-                _rigCamera.Render();
-            }
-            finally
-            {
-                _canvas.enabled = false;
-            }
-        }
-
-        // ---- offscreen rig (GI fallback only) --------------------------------------------
-
+        // Its own parking slot keeps this rig's manual renders apart from the fuel rig's.
         private void EnsureRig()
         {
-            if (_rigRoot != null &&
-                _rigCamera != null &&
-                _canvas != null &&
-                _renderTexture != null &&
-                _renderTexture.IsCreated())
-            {
+            if (_rig.IsBuilt)
                 return;
-            }
 
-            DestroyRig();
+            _rig.Destroy();
 
             FuelMonitorHost.Style style = FuelMonitorHost.ResolveStyle(null);
-
-            _rigRoot = new GameObject("Y4NGZ_BatteryWarningRig");
-            UnityEngine.Object.DontDestroyOnLoad(_rigRoot);
-            // Separate from the fuel rig so simultaneous manual renders cannot overlap.
-            _rigRoot.transform.position = new Vector3(
-                OffscreenRigParking.SlotX(OffscreenRigSlot.BatteryWarning),
-                OffscreenRigParking.ParkingHeight,
-                0f);
-
-            _renderTexture = new RenderTexture(RenderWidth, RenderHeight, 0, RenderTextureFormat.ARGB32)
-            {
-                name = "Y4NGZ_BatteryWarningRT",
-                filterMode = FilterMode.Bilinear,
-                wrapMode = TextureWrapMode.Clamp,
-                antiAliasing = 1
-            };
-            if (!_renderTexture.Create())
-            {
-                DestroyRig();
+            if (!_rig.Build(style.Font, style.Sprites, new Color(.025f,.015f,.008f,1f), new Color(1f,.55f,.12f,1f), TextAlignmentOptions.Center))
                 throw new InvalidOperationException("Battery warning RenderTexture.Create() failed.");
-            }
-
-            var cameraGo = new GameObject("BatteryWarningCamera");
-            cameraGo.transform.SetParent(_rigRoot.transform, false);
-            cameraGo.transform.localPosition = new Vector3(0f, 0f, -10f);
-            _rigCamera = cameraGo.AddComponent<Camera>();
-            _rigCamera.clearFlags = CameraClearFlags.SolidColor;
-            _rigCamera.backgroundColor = new Color(.025f,.015f,.008f,1f);
-            _rigCamera.orthographic = true;
-            _rigCamera.orthographicSize = RenderHeight * 0.5f;
-            _rigCamera.aspect = RenderWidth / (float)RenderHeight;
-            _rigCamera.nearClipPlane = 0.1f;
-            _rigCamera.farClipPlane = 30f;
-            _rigCamera.cullingMask = 1 << 5;
-            _rigCamera.targetTexture = _renderTexture;
-            _rigCamera.enabled = false;
-
-            // Under HDRP a manually driven camera without HDAdditionalCameraData cannot
-            // resolve into its target texture and stomps the backbuffer with its clear
-            // colour instead. Same treatment the quota announcement rig uses.
-            HDAdditionalCameraData hdrp = cameraGo.AddComponent<HDAdditionalCameraData>();
-            hdrp.clearColorMode = HDAdditionalCameraData.ClearColorMode.Color;
-            hdrp.backgroundColorHDR = _rigCamera.backgroundColor;
-            hdrp.volumeLayerMask = 0;
-            Y4NGZCompany.ShipSystems.Rendering.CameraRenderProfile.ApplyProfile(
-                _rigCamera, Y4NGZCompany.ShipSystems.Rendering.CameraRenderRole.Unlit);
-
-            var canvasGo = new GameObject("BatteryWarningCanvas", typeof(RectTransform));
-            canvasGo.transform.SetParent(_rigRoot.transform, false);
-            canvasGo.layer = 5;
-            _canvas = canvasGo.AddComponent<Canvas>();
-            _canvas.renderMode = RenderMode.WorldSpace;
-            _canvas.worldCamera = _rigCamera;
-            _canvas.enabled = false;
-            RectTransform canvasRt = canvasGo.GetComponent<RectTransform>();
-            canvasRt.sizeDelta = new Vector2(RenderWidth, RenderHeight);
-
-            Image background = canvasGo.AddComponent<Image>();
-            background.color = new Color(.025f,.015f,.008f,1f);
-            background.raycastTarget = false;
-
-            // One plain text block, exactly like a GI text monitor: no header rule, no gauge,
-            // no status strip. Auto-sizing stands in for GI's hand-tuned per-screen font size,
-            // which is not readable from outside its prefab.
-            var textGo = new GameObject("Readout", typeof(RectTransform));
-            textGo.transform.SetParent(canvasRt, false);
-            textGo.layer = 5;
-            _rigText = textGo.AddComponent<TextMeshProUGUI>();
-            if (style.Font != null) _rigText.font = style.Font;
-            if (style.Sprites != null) _rigText.spriteAsset = style.Sprites;
-            _rigText.color = new Color(1f,.55f,.12f,1f);
-            _rigText.alignment = TextAlignmentOptions.Center;
-            _rigText.raycastTarget = false;
-            _rigText.enableWordWrapping = true;
-            _rigText.richText = true;
-            _rigText.enableAutoSizing = true;
-            _rigText.fontSizeMin = 18f;
-            _rigText.fontSizeMax = 72f;
-            _rigText.margin = new Vector4(16f, 12f, 16f, 12f);
-            _rigText.text = string.Empty;
-
-            RectTransform textRt = _rigText.rectTransform;
-            textRt.anchorMin = Vector2.zero;
-            textRt.anchorMax = Vector2.one;
-            textRt.offsetMin = Vector2.zero;
-            textRt.offsetMax = Vector2.zero;
-
-        }
-
-
-        private void DestroyRig()
-        {
-            if (_renderTexture != null)
-            {
-                _renderTexture.Release();
-                UnityEngine.Object.Destroy(_renderTexture);
-                _renderTexture = null;
-            }
-            if (_rigRoot != null)
-            {
-                UnityEngine.Object.Destroy(_rigRoot);
-                _rigRoot = null;
-            }
-            _rigCamera = null;
-            _canvas = null;
-            _rigText = null;
         }
 
         private sealed class SurfaceBinding : IMonitorSurfaceBinding

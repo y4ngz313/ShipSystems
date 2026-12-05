@@ -1,19 +1,17 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
-using System.Security.Cryptography;
-using System.Text;
 using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.ShipSystems.Fuel;
 
 namespace Y4NGZCompany.ShipSystems.Power
 {
     internal static class SpareBatteryItemRegistry
     {
         private const string PrefabName = "LGUShipSystems_SpareBatteryItem";
-        private const string ItemName = "Spare Battery";
-        private const float VisualTargetMaxDimension = 1.15f;
+        // The pickup is the replaceable cell alone, at the hull mount scale, so it is the same size as the
+        // cell that fell; the minimum collider keeps it easy to grab.
         private const float MinimumPickupWidth = 1.1f;
         private const float MinimumPickupHeight = 0.9f;
         private const float MinimumPickupDepth = 1.1f;
@@ -146,12 +144,13 @@ namespace Y4NGZCompany.ShipSystems.Power
                 AudioSource audio = root.AddComponent<AudioSource>();
                 audio.playOnAwake = false;
                 audio.spatialBlend = 1f;
+                audio.dopplerLevel = 0f;
                 audio.rolloffMode = AudioRolloffMode.Linear;
                 audio.minDistance = 2f;
                 audio.maxDistance = 22f;
                 audio.volume = 0.25f;
 
-                GameObject visual = BatteryAssetLoader.CreateBatteryVisual(root.transform, "SpareBatteryVisual", VisualTargetMaxDimension);
+                GameObject visual = BatteryAssetLoader.CreateCellVisual(root.transform, "SpareBatteryVisual", BatteryHullMount.MountScale);
                 PositionVisualBelowPickupRoot(root, visual);
 
                 BoxCollider collider = CreatePickupCollider(root, visual);
@@ -160,7 +159,7 @@ namespace Y4NGZCompany.ShipSystems.Power
 
                 SetupScanNode(root, collider);
 
-                ItemProperties = BuildItemProperties(root);
+                ItemProperties = BuildItemProperties(root, visual);
                 prop.itemProperties = ItemProperties;
                 ItemProperties.spawnPrefab = root;
                 Prefab = root;
@@ -176,41 +175,14 @@ namespace Y4NGZCompany.ShipSystems.Power
             }
         }
 
-        private static Item BuildItemProperties(GameObject prefab)
+        private static Item BuildItemProperties(GameObject prefab, GameObject visual)
         {
             Item item = ScriptableObject.CreateInstance<Item>();
             item.name = "LGU Spare Battery Item";
-            item.itemName = ItemName;
             item.spawnPositionTypes = new List<ItemGroup>();
-            item.twoHanded = true;
-            item.twoHandedAnimation = true;
-            item.canBeGrabbedBeforeGameStart = true;
-            item.disallowUtilitySlot = true;
-            item.weight = 1.16f;
-            item.itemSpawnsOnGround = true;
-            item.isConductiveMetal = true;
-            item.isScrap = false;
-            item.creditsWorth = 0;
-            item.minValue = 0;
-            item.maxValue = 0;
             item.spawnPrefab = prefab;
-            item.requiresBattery = false;
-            item.batteryUsage = 0f;
-            item.automaticallySetUsingPower = false;
-            item.grabAnimationTime = 0.45f;
-            item.syncGrabFunction = true;
-            item.syncUseFunction = true;
-            item.syncDiscardFunction = true;
-            item.syncInteractLRFunction = true;
-            item.toolTips = new[] { "Dock at exterior battery" };
-            item.verticalOffset = GroundVerticalOffset;
-            item.floorYOffset = 0;
-            item.allowDroppingAheadOfPlayer = true;
-            item.restingRotation = Vector3.zero;
-            item.rotationOffset = Vector3.zero;
-            item.positionOffset = Vector3.zero;
-            item.meshOffset = false;
-            item.canBeInspected = true;
+            SpareBatteryItemDefinition.Apply(item, SpareBatteryHotbarIcon.Load(), GroundVerticalOffset,
+                visual != null ? visual.transform.localPosition : Vector3.zero);
             return item;
         }
 
@@ -252,7 +224,7 @@ namespace Y4NGZCompany.ShipSystems.Power
             ScanNodeProperties scan = instance.GetComponentInChildren<ScanNodeProperties>(true);
             if (scan != null)
             {
-                scan.headerText = ItemName;
+                scan.headerText = SpareBatteryItemDefinition.ItemName;
                 scan.subText = "ship power replacement";
                 scan.scrapValue = 0;
             }
@@ -312,7 +284,7 @@ namespace Y4NGZCompany.ShipSystems.Power
                 : new Vector3(1.2f, 1.0f, 1.2f);
 
             ScanNodeProperties scanNode = scanObject.AddComponent<ScanNodeProperties>();
-            scanNode.headerText = ItemName;
+            scanNode.headerText = SpareBatteryItemDefinition.ItemName;
             scanNode.subText = "ship power replacement";
             scanNode.maxRange = 30;
             scanNode.minRange = 1;
@@ -329,24 +301,7 @@ namespace Y4NGZCompany.ShipSystems.Power
 
             try
             {
-                uint hash;
-                using (MD5 md5 = MD5.Create())
-                {
-                    byte[] bytes = md5.ComputeHash(Encoding.UTF8.GetBytes(ShipSystemsBootstrap.PluginGuid + "." + PrefabName));
-                    hash = BitConverter.ToUInt32(bytes, 0);
-                }
-
-                Type type = typeof(NetworkObject);
-                PropertyInfo property = type.GetProperty("GlobalObjectIdHash", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                if (property != null && property.CanWrite)
-                {
-                    property.SetValue(networkObject, hash);
-                    return;
-                }
-
-                FieldInfo field = type.GetField("GlobalObjectIdHash", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                                  ?? type.GetField("<GlobalObjectIdHash>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
-                field?.SetValue(networkObject, hash);
+                FuelRuntimeUtility.SetStableNetworkHash(networkObject, ShipSystemsBootstrap.PluginGuid + "." + PrefabName);
             }
             catch (Exception ex)
             {

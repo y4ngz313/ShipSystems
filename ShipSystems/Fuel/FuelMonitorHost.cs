@@ -1,6 +1,8 @@
 using System;
 using System.Reflection;
 using BepInEx.Bootstrap;
+using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Interop;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -145,9 +147,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
         /// <summary>
         /// Resolves the GI slot whose screen mesh is named <paramref name="screenName"/>. Name
-        /// matching is on the renderer's own GameObject name, which is what
-        /// <c>GeneralImprovementsMonitors.TryResolveScreenByName</c> matches on too, so a config
-        /// value that resolves for the property-block path resolves here as well.
+        /// matching is on the renderer's own GameObject name.
         /// </summary>
         internal static bool TryResolveSlot(string screenName, out Slot slot)
         {
@@ -195,7 +195,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             return slot.Renderer != null;
         }
 
-        /// <summary>Accepts "Screen9", "screen 9" and a bare "9" alike — same rule as Core.</summary>
+        /// <summary>Accepts "Screen9", "screen 9" and a bare "9" alike.</summary>
         private static string NormalizeScreenName(string screenName)
         {
             if (string.IsNullOrWhiteSpace(screenName)) return string.Empty;
@@ -316,10 +316,8 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         }
 
         /// <summary>
-        /// GI colours its own values (green/yellow/orange/red) with inline rich-text tags when
-        /// <c>UseMoreMonitorTextColors</c> is on, and leaves them plain when it is off. The fuel
-        /// readout follows the same switch so it is never the one loud screen on a wall the
-        /// player asked to keep monochrome.
+        /// GI's extra-colour switch controls the fuel reading's gold/red tags too. When it is off,
+        /// the reading stays plain in the monitor's own text colour, as the player requested.
         /// </summary>
         internal static bool UseMoreMonitorTextColors
         {
@@ -387,6 +385,19 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
         // ---- reflection ------------------------------------------------------------------
 
+        /// <summary>
+        /// False when GeneralImprovements' monitor API did not resolve (type, method or mesh
+        /// member missing, or the binding threw); no slot can then be found by any name.
+        /// </summary>
+        internal static bool MonitorApiResolved
+        {
+            get
+            {
+                Resolve();
+                return _getMonitorAtIndex != null && _meshRendererMember != null;
+            }
+        }
+
         private static void Resolve()
         {
             if (_resolved) return;
@@ -395,7 +406,11 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             try
             {
                 Type api = Type.GetType(MonitorsApiTypeName, throwOnError: false);
-                if (api == null) return;
+                if (api == null)
+                {
+                    WarnApiUnresolved("GeneralImprovements.API.MonitorsAPI");
+                    return;
+                }
 
                 _getMonitorAtIndex = api.GetMethod(
                     "GetMonitorAtIndex",
@@ -403,10 +418,16 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                     binder: null,
                     types: new[] { typeof(int) },
                     modifiers: null);
-                if (_getMonitorAtIndex == null) return;
+                if (_getMonitorAtIndex == null)
+                {
+                    WarnApiUnresolved("MonitorsAPI.GetMonitorAtIndex(int)");
+                    return;
+                }
 
                 Type info = _getMonitorAtIndex.ReturnType;
                 _meshRendererMember = FindMember(info, "MeshRenderer");
+                if (_meshRendererMember == null)
+                    WarnApiUnresolved("MonitorInfo.MeshRenderer");
                 _textCanvasMember = FindMember(info, "TextCanvas");
                 _assignmentMember = FindMember(info, "Assignment");
                 _screenMaterialIndexMember = FindMember(info, "ScreenMaterialIndex");
@@ -417,7 +438,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                     types: new[] { typeof(string) },
                     modifiers: null);
             }
-            catch
+            catch (Exception ex)
             {
                 _getMonitorAtIndex = null;
                 _queueRender = null;
@@ -425,7 +446,23 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                 _textCanvasMember = null;
                 _assignmentMember = null;
                 _screenMaterialIndexMember = null;
+                WarnApiUnresolved($"MonitorsAPI binding ({ex.GetType().Name}: {ex.Message})");
             }
+        }
+
+        // Same tag and bridge name as Core's GeneralImprovementsMonitors, so one unresolved API
+        // is reported once per session.
+        private static void WarnApiUnresolved(string member)
+        {
+            PluginPresence.WarnShapeChanged(
+                ShipSystemsBootstrap.Log,
+                "GeneralImprovements",
+                "monitor API",
+                GeneralImprovementsGuid,
+                member,
+                "the fuel monitor cannot find a GeneralImprovements screen to bind",
+                ShipSystemsPlugin.Name,
+                ShipSystemsPlugin.Version);
         }
 
         private static void ProbeColors()

@@ -25,18 +25,30 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         {
             float volume = ShipSystemsBootstrap.FuelMonitorSoundVolume?.Value ?? .35f;
             if (clip == null || volume <= 0f || (_boundRenderer == null && !_vanillaPanel.IsBuilt)) return;
+            PrepareCountdownSource();
+            if (_countdownSource != null) _countdownSource.PlayOneShot(clip, volume);
+        }
+
+        private void PrepareCountdownSource()
+        {
+            Transform parent = _boundRenderer != null ? _boundRenderer.transform : null;
+            if (parent == null && StartOfRound.Instance != null)
+                parent = StartOfRound.Instance.elevatorTransform;
+            if (parent == null) return;
             if (_countdownSource == null)
             {
                 var go = new GameObject("ShipFuelMonitorAudio");
                 _countdownSource = go.AddComponent<AudioSource>();
                 _countdownSource.playOnAwake = false;
                 _countdownSource.spatialBlend = 1f;
+                _countdownSource.dopplerLevel = 0f;
                 _countdownSource.rolloffMode = AudioRolloffMode.Linear;
                 _countdownSource.minDistance = 1f;
                 _countdownSource.maxDistance = 8f;
             }
+            if (_countdownSource.transform.parent != parent)
+                _countdownSource.transform.SetParent(parent, false);
             _countdownSource.transform.position = SoundPosition;
-            _countdownSource.PlayOneShot(clip, volume);
         }
     }
 }

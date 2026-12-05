@@ -3,6 +3,7 @@ using GameNetcodeStuff;
 using Unity.Collections;
 using Unity.Netcode;
 using UnityEngine;
+using Y4NGZCore.Modules.Net;
 namespace Y4NGZCompany.ShipSystems.Layout
 {
     internal sealed partial class ShipSystemsController
@@ -12,15 +13,16 @@ namespace Y4NGZCompany.ShipSystems.Layout
         private readonly Dictionary<ulong,float> _lastPlayerBatteryHit = new Dictionary<ulong,float>();
         internal bool RequestBatteryDamage(int force, Vector3 origin, PlayerControllerB player, bool shotgun)
         {
-            if (_batteryStation == null || force <= 0) return false;
-            if (IsServerRuntime()) return ApplyPlayerBatteryHit(force, origin, player, shotgun);
+            if (!SystemsEnabled || _batteryStation == null || force <= 0) return false;
+            if (NetworkRole.IsServerOrNotListening()) return ApplyPlayerBatteryHit(force, origin, player, shotgun);
             if (player == null || player != GameNetworkManager.Instance?.localPlayerController) return false;
             using (var writer = new FastBufferWriter(32, Allocator.Temp))
-            { writer.WriteValueSafe(force); writer.WriteValueSafe(origin); writer.WriteValueSafe(shotgun); SendToServer(MsgBatteryDamage,writer); }
+            { writer.WriteValueSafe(force); writer.WriteValueSafe(origin); writer.WriteValueSafe(shotgun); NamedMessages.SendToServer(MsgBatteryDamage,writer); }
             return true;
         }
         private bool ApplyPlayerBatteryHit(int force, Vector3 origin, PlayerControllerB player, bool shotgun)
         {
+            if (!SystemsEnabled || _batteryStation == null) return false;
             if (player != null)
             {
                 if (player.isPlayerDead || !player.isPlayerControlled) return false;
@@ -36,7 +38,7 @@ namespace Y4NGZCompany.ShipSystems.Layout
         }
         private void OnReceiveBatteryDamage(ulong sender, FastBufferReader reader)
         {
-            if (!IsServer()) return;
+            if (!NetworkRole.IsListeningServer() || !SystemsEnabled) return;
             if (!reader.TryBeginRead(sizeof(int)+sizeof(float)*3+sizeof(bool))) return;
             reader.ReadValueSafe(out int force); reader.ReadValueSafe(out Vector3 origin); reader.ReadValueSafe(out bool shotgun);
             var players=StartOfRound.Instance?.allPlayerScripts;
@@ -46,7 +48,7 @@ namespace Y4NGZCompany.ShipSystems.Layout
         }
         internal void HitBatteryWithShotgun(Vector3 origin, Vector3 forward, PlayerControllerB player)
         {
-            if (_batteryStation == null || !_batteryStation.DamageAvailable) return;
+            if (!SystemsEnabled || _batteryStation == null || !_batteryStation.DamageAvailable) return;
             // Geometry matches a close-range pellet cone; walls still occlude it.
             Vector3 point=_batteryStation.DamagePoint(origin);
             float distance=Vector3.Distance(origin,point);
@@ -55,27 +57,26 @@ namespace Y4NGZCompany.ShipSystems.Layout
         }
         internal void HitBatteryWithExplosion(Vector3 origin,float killRange,float damageRange,int damage)
         {
-            if (_batteryStation == null || damageRange <= 0f || !_batteryStation.CanHitFrom(origin,Mathf.Max(killRange,damageRange)))return;
-            float distance=Vector3.Distance(origin,_batteryStation.DamagePoint(origin));
-            int amount=distance<=killRange ? 100 : Mathf.Clamp(Mathf.CeilToInt(damage/20f),1,10);
-            if(damage>0 || distance<=killRange)_batteryStation.ApplyDamage(amount,"explosion");
+            if (!SystemsEnabled || _batteryStation == null) return;
+            _batteryStation.HitFromExplosion(origin, killRange, damageRange, damage);
         }
         internal void PlayBatteryDamageFeedback(bool critical)
         {
             PlayBatteryDamageFeedbackLocal(critical);
             using(var writer=new FastBufferWriter(1,Allocator.Temp))
-            { writer.WriteValueSafe(critical); SendToAll(MsgBatteryDamageFeedback,writer); }
+            { writer.WriteValueSafe(critical); NamedMessages.SendToAll(MsgBatteryDamageFeedback,writer); }
         }
         private void OnReceiveBatteryDamageFeedback(ulong sender,FastBufferReader reader)
         {
-            if(IsServer() || !IsServerMessage(sender) || !reader.TryBeginRead(1))return;
+            if(NetworkRole.IsListeningServer() || !SystemsEnabled || !NamedMessages.IsServerMessage(sender) || !reader.TryBeginRead(1))return;
             reader.ReadValueSafe(out bool critical); PlayBatteryDamageFeedbackLocal(critical);
         }
         private void PlayBatteryDamageFeedbackLocal(bool critical)
         {
             if(_batteryBroken)return;
+            GetBatteryAudioStation().StartSabotageAlarm("damage-hit");
             EnsureBatteryAudioClips(); PlayShipAudibleOneShot(_batteryThudClip,.8f);
-            _batteryStation?.DuckWorkingLoop(1f); _batteryWarnings.Pulse(critical);
+            _batteryStation?.DuckWorkingLoop(1f); if (_batteryStation != null) _batteryStation.NotifyHitPresented(); _batteryWarnings.Pulse(critical);
         }
     }
 }

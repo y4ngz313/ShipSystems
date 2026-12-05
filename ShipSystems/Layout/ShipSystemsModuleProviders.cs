@@ -7,8 +7,8 @@
 // cached MethodInfo handles:
 //
 //   * the Bundy escalation, for battery-sabotage direction (BundyShipSystemsBridge);
-//   * the ship-power escalation objective, for the four power-status reads
-//     (ShipPowerEscalationObjectiveState);
+//   * the ship-power escalation objective and battery-failure card, for power-status reads
+//     (ShipPowerEscalationObjectiveState and ContractHUDManager);
 //   * the monitor takeover, to hand the wall over (ShipSystemsTakeoverBridge).
 //
 // Every one of those strings names the *monolith*. After the split each resolves to null, the
@@ -29,15 +29,21 @@ using Y4NGZCore.Modules.ShipSystems;
 namespace Y4NGZCompany.ShipSystems.Layout
 {
     /// <summary>
-    /// Registers Ship Systems' power-status, battery-sabotage and monitor-takeover-sink
-    /// providers. Called once from <c>ShipSystemsBootstrap.Initialize</c>.
+    /// Registers Ship Systems' providers into the Core module contract layer: the fuel/power
+    /// set from <see cref="EnsureRegistered"/> (<c>ShipSystemsBootstrap.Initialize</c>, behind
+    /// <c>General</c> / <c>Enabled</c>) and the ship-upgrade set from
+    /// <see cref="EnsureLayoutProvidersRegistered"/> (<c>ShipLayoutBootstrap.Initialize</c>,
+    /// unconditional).
     /// </summary>
     internal static class ShipSystemsModuleProviders
     {
         private static PowerStatusProvider _power;
         private static BatterySabotageCoordinator _sabotage;
         private static ShipFuelRewardProvider _fuelReward;
-        private static FuelRoutingService _fuelRouting;
+        private static ShipUpgradeRewardProvider _upgradeReward;
+        private static UpgradeStateProvider _upgradeState;
+        private static TerminalConstellationUnlockSource _externalUnlocks;
+        private static Func<IReadOnlyList<string>> _upgradeCatalog;
 
         /// <summary>Idempotent: a second call replaces this module's own registrations.</summary>
         internal static void EnsureRegistered()
@@ -48,101 +54,126 @@ namespace Y4NGZCompany.ShipSystems.Layout
             _power = new PowerStatusProvider();
             _sabotage = new BatterySabotageCoordinator();
             _fuelReward = new ShipFuelRewardProvider();
-            _fuelRouting = new FuelRoutingService();
+            // Free host grants through the refit ledger; the ledger's generation is the session
+            // key that lets the provider forget what it granted.
+            _upgradeReward = new ShipUpgradeRewardProvider(
+                ShipSystemsApi.ServerGrantUpgrade,
+                () => ShipCommandController.RefitLedgerGeneration);
 
             ModuleCapabilityRegistry.Register(ModuleCapabilities.ShipPowerStatus, _power);
             ModuleCapabilityRegistry.Register(ModuleCapabilities.BatterySabotage, _sabotage);
-            // #666: the monitor-takeover sink and presentation coordinator moved to Core's
-            // ShipPresentationScopes (registered from CorePlugin), and the constellation
-            // unlock source plus the ship-upgrade catalogue registration moved to
-            // Y4NGZTerminalUpgrades with the terminal and the upgrade enum.
-            ModuleCapabilityRegistry.Register(ModuleCapabilities.ShipFuelRouting, _fuelRouting);
+            // The monitor-takeover sink and presentation coordinator are Core's
+            // ShipPresentationScopes (registered from CorePlugin). The constellation unlock
+            // source and the ship-upgrade catalogue are EnsureLayoutProvidersRegistered's.
 
-            // Registering the fuel provider is what re-offers every ship_fuel milestone the
-            // ledger is still holding deferred: the broker raises RewardProviderAvailable off
-            // this call, and the milestone owner replays what it owes. That is the whole
-            // mechanism by which turning the fuel system on mid-save pays out the milestones
+            // Registering the ship_fuel reward provider with the broker is what re-offers every
+            // ship_fuel milestone the ledger is still holding deferred: the broker raises
+            // RewardProviderAvailable off this call, and the milestone owner replays what it
+            // owes. That is how turning the fuel system on mid-save pays out the milestones
             // already passed.
             QuotaRewardBroker.RegisterProvider(_fuelReward);
+            // The ship_upgrade provider has the fuel provider's lifetime, and its registration
+            // re-offers deferred ship_upgrade actions the same way.
+            QuotaRewardBroker.RegisterProvider(_upgradeReward);
         }
 
         /// <summary>
-        /// Route-fuel pricing and reservation for the custom terminal (#666), which lives in
-        /// Y4NGZTerminalUpgrades now and cannot reference this assembly. Every member
-        /// forwards to <see cref="ShipSystemsApi"/> so the null-controller case is handled in
-        /// exactly one place.
+        /// The upgrade ledger other plugins read upgrade levels and the current layout from, the
+        /// terminal's constellation unlock rules for the reward screen, and the ship-upgrade
+        /// catalogue for the milestone owner. Registered whether or not <c>General</c> /
+        /// <c>Enabled</c> is on: that key switches fuel and the battery, and the refits and the
+        /// custom terminal never depended on it. Idempotent until <paramref name="scope"/> is
+        /// released, which unregisters all three and lets the next call register again.
         /// </summary>
-        private sealed class FuelRoutingService : IShipFuelRoutingService
+        internal static void EnsureLayoutProvidersRegistered(RefitRegistrations scope)
         {
-            public bool IsFuelSystemEnabled => ShipSystemsApi.IsFuelSystemEnabled();
+            if (_upgradeState != null)
+                return;
 
-            public float FuelFraction => ShipSystemsApi.GetFuelFraction();
+            _upgradeState = new UpgradeStateProvider();
+            _externalUnlocks = new TerminalConstellationUnlockSource();
+            // The milestone owner has to enumerate every ship upgrade to build its authoritative
+            // unlock snapshot, and the enum is ours. It reads the catalogue instead of the type.
+            _upgradeCatalog = BuildShipUpgradeCatalog;
 
-            public float FuelCapacity => ShipSystemsApi.GetFuelCapacity();
-
-            public ShipFuelRouteQuote GetRouteQuote(
-                int routeIndex,
-                int levelId,
-                string moonName,
-                string riskTier,
-                string constellationKey,
-                string constellationName,
-                bool isCompanyMoon)
+            // Added first so it is released last, after the three unregistrations.
+            scope.Add("layout provider guard", () =>
             {
-                return Convert(ShipSystemsApi.GetFuelQuoteForRoute(
-                    routeIndex, levelId, moonName, riskTier,
-                    constellationKey, constellationName, isCompanyMoon));
+                _upgradeState = null;
+                _externalUnlocks = null;
+                _upgradeCatalog = null;
+            });
+            RefitProviderRegistration.Register(scope, _upgradeState, _externalUnlocks, _upgradeCatalog);
+        }
+
+        /// <summary>
+        /// Every ship-upgrade ID, as the stable strings the milestone configuration uses — the
+        /// enum member names, which is what players type into the config file.
+        /// </summary>
+        private static IReadOnlyList<string> BuildShipUpgradeCatalog() =>
+            ShipUpgradeCatalog.All
+                .Select(definition => definition.Id.ToString())
+                .ToArray();
+
+        /// <summary>
+        /// The upgrade ledger, keyed by the enum member names — the same strings the
+        /// reflected <c>ShipSystemsApi.HasUpgrade(string)</c> surface has always taken.
+        /// </summary>
+        private sealed class UpgradeStateProvider : IShipUpgradeStateProvider
+        {
+            public int GetUpgradeLevel(string upgradeKey)
+            {
+                if (string.IsNullOrWhiteSpace(upgradeKey) ||
+                    !Enum.TryParse(upgradeKey, ignoreCase: true, out ShipUpgradeId id) ||
+                    !ShipUpgradeCatalog.IsActive(id))
+                {
+                    return 0;
+                }
+
+                ShipCommandController controller = ShipCommandController.Instance;
+                return controller != null ? controller.GetUpgradeLevel(id) : 0;
             }
 
-            public bool TryReserveRouteFuel(
-                int routeIndex,
-                int levelId,
-                string moonName,
-                string riskTier,
-                string constellationKey,
-                string constellationName,
-                bool isCompanyMoon,
-                out ShipFuelRouteQuote quote)
+            public string CurrentLayoutName
             {
-                bool reserved = ShipSystemsApi.TryReserveFuelForRoute(
-                    routeIndex, levelId, moonName, riskTier,
-                    constellationKey, constellationName, isCompanyMoon,
-                    out Fuel.ShipFuelQuote raw);
-                quote = Convert(raw);
-                return reserved;
+                get
+                {
+                    // Applied layout when one is known this session, computed otherwise —
+                    // the same fallback chain the battery station's two direct reads made
+                    // before the split.
+                    ShipLayoutType current = ShipLayoutManager.CurrentLayout;
+                    if (current != ShipLayoutType.Vanilla)
+                        return current.ToString();
+
+                    ShipCommandController controller = ShipCommandController.Instance;
+                    return (controller != null ? controller.GetComputedLayout() : ShipLayoutType.Vanilla)
+                        .ToString();
+                }
             }
+        }
 
-            public bool CommitReservedRoute(int routeIndex) =>
-                ShipSystemsApi.CommitReservedFuelRoute(routeIndex);
+        /// <summary>
+        /// The terminal's own constellation unlock rules, as an external quota-unlock source.
+        ///
+        /// <para>These come from a companion mod's config file and can unlock a constellation at
+        /// a quota the milestone configuration has never heard of, so the reward screen cannot
+        /// derive them — it used to read <c>ConstellationUnlockRules</c> directly, which is the
+        /// milestone owner reaching into the terminal. Only the constellation category is
+        /// answered; anything else gets an empty list, which is the contract's absent
+        /// behaviour.</para>
+        /// </summary>
+        private sealed class TerminalConstellationUnlockSource : IExternalQuotaUnlockSource
+        {
+            private static readonly string[] Empty = new string[0];
 
-            public void CancelReservedRoute() => ShipSystemsApi.CancelReservedFuelRoute();
-
-            public float GetConstellationEntryCost(string constellationName) =>
-                ShipSystemsApi.GetConstellationEntryFuelCost(constellationName);
-
-            public float GetMoonCostForConstellation(string constellationName, bool isCompanyMoon) =>
-                ShipSystemsApi.GetMoonFuelCostForConstellation(constellationName, isCompanyMoon);
-
-            public int SourceFillCount => ShipSystemsApi.GetFuelSourceFillCount();
-
-            public int FilledPumpFuelAmount => ShipSystemsApi.GetFilledPumpFuelAmount();
-
-            private static ShipFuelRouteQuote Convert(Fuel.ShipFuelQuote quote)
+            public IReadOnlyList<string> GetUnlockedAtQuota(string category, int completedQuotas)
             {
-                return new ShipFuelRouteQuote(
-                    quote.FuelSystemAvailable,
-                    quote.IsAffordable,
-                    quote.IsCurrentConstellation,
-                    quote.HasFuelSource,
-                    quote.FuelAvailable,
-                    quote.FuelCapacity,
-                    quote.ReservedFuel,
-                    quote.EntryFuelCost,
-                    quote.MoonFuelCost,
-                    quote.RouteKey,
-                    quote.ConstellationKey,
-                    quote.ConstellationName,
-                    quote.DenialText);
+                if (category != QuotaUnlockCategories.Constellation)
+                    return Empty;
+
+                return ShipTerminal.ConstellationUnlockRules
+                    .ComputeUnlockedAtQuota(completedQuotas)
+                    .ToArray();
             }
         }
 
@@ -188,6 +219,15 @@ namespace Y4NGZCompany.ShipSystems.Layout
         {
             public bool IsRestoreObjectiveActive => ShipSystemsApi.IsRestoreObjectiveActive();
             public bool IsBatteryBroken => ShipSystemsApi.IsBatteryBroken();
+            public bool IsShipPowerOnline => ShipSystemsApi.IsShipPowerOnline();
+            public bool IsRestoreRecoveryActionableInOrbit
+            {
+                get
+                {
+                    ShipSystemsController controller = ShipSystemsController.Instance;
+                    return controller != null && controller.IsRestoreRecoveryActionableInOrbit;
+                }
+            }
             public string RestoreRecoveryObjectiveText =>
                 ShipSystemsApi.GetRestoreRecoveryObjectiveText() ?? string.Empty;
             public bool IsAnyPlayerHoldingRestoreItem =>

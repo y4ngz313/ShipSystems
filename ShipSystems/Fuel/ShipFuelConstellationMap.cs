@@ -1,22 +1,14 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
-using BepInEx;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Moons;
 
 namespace Y4NGZCompany.ShipSystems.Fuel
 {
     internal static class ShipFuelConstellationMap
     {
-        private sealed class Entry
-        {
-            internal string Key;
-            internal string DisplayName;
-            internal List<string> MoonNames = new List<string>();
-        }
-
-        private static List<Entry> _cachedEntries;
+        private static List<ConstellationListing> _cachedEntries;
         private static DateTime _cachedWriteTimeUtc;
 
         internal static bool TryResolveRoute(
@@ -33,16 +25,16 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             if (level == null)
                 return false;
 
-            List<Entry> entries = Load();
+            List<ConstellationListing> entries = Load();
             for (int i = 0; i < entries.Count; i++)
             {
-                Entry entry = entries[i];
-                if (!MoonMatches(level, entry.MoonNames))
+                ConstellationListing entry = entries[i];
+                if (!MoonMatches(level, entry.Moons))
                     continue;
 
                 constellationKey = entry.Key;
                 constellationName = entry.DisplayName;
-                routeIndexes = BuildRouteIndexes(levels, entry.MoonNames);
+                routeIndexes = BuildRouteIndexes(levels, entry.Moons);
                 if (routeIndexes.Length == 0 && routeIndex >= 0)
                     routeIndexes = new[] { routeIndex };
                 FuelRouteConstellationIndexCache.Remember(constellationKey, routeIndexes);
@@ -52,62 +44,24 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             return false;
         }
 
-        private static List<Entry> Load()
+        private static List<ConstellationListing> Load()
         {
-            string path = Path.Combine(Paths.ConfigPath, "com.github.darmuh.LethalConstellations.cfg");
-            DateTime writeTime = File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTime.MinValue;
-            if (_cachedEntries != null && writeTime == _cachedWriteTimeUtc)
+            if (!ConstellationConfigFile.NeedsRead(_cachedEntries != null, _cachedWriteTimeUtc, out DateTime writeTime, out _))
                 return _cachedEntries;
 
-            var entries = new List<Entry>();
+            List<ConstellationListing> entries = null;
             try
             {
-                if (File.Exists(path))
-                {
-                    foreach (string rawLine in File.ReadAllLines(path))
-                    {
-                        string line = rawLine.Trim();
-                        if (!line.StartsWith("ManualSetupListing", StringComparison.OrdinalIgnoreCase))
-                            continue;
-
-                        int equals = line.IndexOf('=');
-                        if (equals < 0)
-                            continue;
-
-                        string value = line.Substring(equals + 1).Trim();
-                        foreach (string segment in value.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
-                        {
-                            int colon = segment.IndexOf(':');
-                            if (colon < 0)
-                                continue;
-
-                            string displayName = segment.Substring(0, colon).Trim();
-                            List<string> moons = segment.Substring(colon + 1)
-                                .Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                                .Select(moon => moon.Trim())
-                                .Where(moon => !string.IsNullOrWhiteSpace(moon))
-                                .ToList();
-                            if (string.IsNullOrWhiteSpace(displayName) || moons.Count == 0)
-                                continue;
-
-                            entries.Add(new Entry
-                            {
-                                Key = ShipFuelConfig.NormalizeKey(displayName),
-                                DisplayName = displayName,
-                                MoonNames = moons,
-                            });
-                        }
-                    }
-                }
+                entries = ConstellationConfigFile.ReadSegments(ShipFuelConfig.NormalizeKey);
             }
             catch (Exception ex)
             {
                 ShipSystemsBootstrap.Log?.LogWarning($"[LGUShipSystems.Fuel] Failed to read constellation map: {ex.Message}");
             }
 
-            _cachedEntries = entries;
+            _cachedEntries = entries ?? new List<ConstellationListing>();
             _cachedWriteTimeUtc = writeTime;
-            return entries;
+            return _cachedEntries;
         }
 
         private static int[] BuildRouteIndexes(SelectableLevel[] levels, List<string> moonNames)

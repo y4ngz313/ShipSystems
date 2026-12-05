@@ -2,9 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
-#if Y4NGZCOMPANY_CUSTOMPASS_PUBLIC
 using Dawn;
-#endif
 using System.Security.Cryptography;
 using System.Text;
 using Unity.Netcode;
@@ -48,29 +46,51 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
             try
             {
-                uint hash;
-                using (MD5 md5 = MD5.Create())
-                {
-                    byte[] bytes = md5.ComputeHash(Encoding.UTF8.GetBytes(ShipSystemsBootstrap.PluginGuid + ".fuel." + name));
-                    hash = BitConverter.ToUInt32(bytes, 0);
-                }
-
-                Type type = typeof(NetworkObject);
-                PropertyInfo property = type.GetProperty("GlobalObjectIdHash", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                if (property != null && property.CanWrite)
-                {
-                    property.SetValue(networkObject, hash);
-                    return;
-                }
-
-                FieldInfo field = type.GetField("GlobalObjectIdHash", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                                  ?? type.GetField("<GlobalObjectIdHash>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
-                field?.SetValue(networkObject, hash);
+                SetStableNetworkHash(networkObject, ShipSystemsBootstrap.PluginGuid + ".fuel." + name);
             }
             catch (Exception ex)
             {
                 ShipSystemsBootstrap.Log?.LogWarning($"[LGUShipSystems.Fuel] Failed to assign NetworkObject hash for {name}: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// Sets NetworkObject.GlobalObjectIdHash to the first four bytes (little-endian) of MD5(UTF-8 <paramref name="seed"/>),
+        /// so every peer derives the same prefab identity. Throws what the hash or the write throws.
+        /// </summary>
+        internal static void SetStableNetworkHash(NetworkObject networkObject, string seed)
+        {
+            uint hash;
+            using (MD5 md5 = MD5.Create())
+                hash = BitConverter.ToUInt32(md5.ComputeHash(Encoding.UTF8.GetBytes(seed)), 0);
+
+            switch (NetworkHashMember())
+            {
+                case PropertyInfo property:
+                    property.SetValue(networkObject, hash);
+                    break;
+                case FieldInfo field:
+                    field.SetValue(networkObject, hash);
+                    break;
+            }
+        }
+
+        // Netcode keeps NetworkObject.GlobalObjectIdHash internal, so it is reached by name: a writable property, else the
+        // field, else an auto-property's backing field. Kept once found.
+        private static MemberInfo _networkHashMember;
+
+        private static MemberInfo NetworkHashMember()
+        {
+            if (_networkHashMember != null)
+                return _networkHashMember;
+
+            Type type = typeof(NetworkObject);
+            PropertyInfo property = type.GetProperty("GlobalObjectIdHash", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            _networkHashMember = property != null && property.CanWrite
+                ? property
+                : (MemberInfo)type.GetField("GlobalObjectIdHash", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                  ?? type.GetField("<GlobalObjectIdHash>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
+            return _networkHashMember;
         }
 
         private static readonly HashSet<int> LethalLibRegisteredPrefabIds = new HashSet<int>();
@@ -158,7 +178,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
         private static void RegisterDawnItemIfAvailable(string itemKey, Item item)
         {
-#if Y4NGZCOMPANY_CUSTOMPASS_PUBLIC
             if (item == null || string.IsNullOrWhiteSpace(itemKey))
                 return;
 
@@ -176,13 +195,8 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             {
                 ShipSystemsBootstrap.Log?.LogWarning($"[LGUShipSystems.Fuel] DawnLib item registration skipped or failed for {item.itemName}; DawnLib may be absent: {ex.Message}");
             }
-#else
-            _ = itemKey;
-            _ = item;
-#endif
         }
 
-#if Y4NGZCOMPANY_CUSTOMPASS_PUBLIC
         // NoInlining keeps the typed Dawn.* references out of RegisterDawnItemIfAvailable's
         // JIT scope, so a missing DawnLib assembly lands in the catch above instead of
         // killing plugin startup.
@@ -198,7 +212,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             NamespacedKey<DawnItemInfo> key = NamespacedKey<DawnItemInfo>.From("lgu_ship_systems", normalizedKey);
             DawnLib.DefineItem(key, item, builder => { });
         }
-#endif
 
         private static string NormalizeDawnItemKey(string value)
         {
@@ -303,6 +316,11 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             }
         }
 
+        private static readonly string[] MaskRemapProperties =
+        {
+            "_MetallicRemapMin", "_MetallicRemapMax", "_SmoothnessRemapMin", "_SmoothnessRemapMax", "_AORemapMin", "_AORemapMax"
+        };
+
         private static Material RebuildMaterialWithGameLit(Material source, Shader gameLit)
         {
             Material rebuilt = new Material(gameLit)
@@ -325,7 +343,13 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             if (copiedNormal)
                 rebuilt.EnableKeyword("_NORMALMAP");
 
-            TryCopyTexture(source, rebuilt, "_MaskMap", "_MaskMap");
+            // A copied mask map is inert until its keyword is on; keep the authored remap ranges with it.
+            if (TryCopyTexture(source, rebuilt, "_MaskMap", "_MaskMap"))
+            {
+                rebuilt.EnableKeyword("_MASKMAP");
+                foreach (string remap in MaskRemapProperties)
+                    TryCopyFloat(source, rebuilt, remap, remap);
+            }
             TryCopyFloat(source, rebuilt, "_Metallic", "_Metallic");
             TryCopyFloat(source, rebuilt, "_Smoothness", "_Smoothness");
             return rebuilt;
@@ -417,21 +441,9 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             if (networkObject == null)
                 return "null";
 
-            try
-            {
-                PropertyInfo property = typeof(NetworkObject).GetProperty("GlobalObjectIdHash", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                object value = property != null ? property.GetValue(networkObject) : null;
-                if (value != null)
-                    return value.ToString();
-
-                FieldInfo field = typeof(NetworkObject).GetField("GlobalObjectIdHash", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                                  ?? typeof(NetworkObject).GetField("<GlobalObjectIdHash>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
-                return field?.GetValue(networkObject)?.ToString() ?? "unreadable";
-            }
-            catch
-            {
-                return "unreadable";
-            }
+            MemberInfo member = NetworkHashMember();
+            object value = member is PropertyInfo property ? property.GetValue(networkObject) : (member as FieldInfo)?.GetValue(networkObject);
+            return value?.ToString() ?? "unreadable";
         }
 
         private static string DescribeMeshes(Renderer[] renderers)

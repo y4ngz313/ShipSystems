@@ -1,6 +1,7 @@
 using System.Collections;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Experience.UITheme;
 
 namespace Y4NGZCompany.ShipSystems.Fuel
 {
@@ -15,12 +16,19 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
         private GrabbableObject _grabbable;
         private ScanNodeProperties _scan;
+        private float _scanFuelValue;
+        private string _scanSubtext;
 
         internal float FuelValue => _fuelValue;
 
         private void Awake()
         {
             RefreshRuntimeReferences();
+        }
+
+        private void OnDestroy()
+        {
+            ScanNodeLabelOverrides.Clear(_scan);
         }
 
         private void Start()
@@ -97,7 +105,9 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         private void RefreshRuntimeReferences()
         {
             _grabbable = GetComponent<GrabbableObject>();
-            _scan = GetComponentInChildren<ScanNodeProperties>(true);
+            ScanNodeProperties scan = GetComponentInChildren<ScanNodeProperties>(true);
+            if (!ReferenceEquals(_scan, scan)) ScanNodeLabelOverrides.Clear(_scan);
+            _scan = scan;
             if (_scan != null && _scan.transform != transform)
             {
                 // Vanilla scans use RaycastHit.transform, which resolves to the
@@ -112,20 +122,33 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
 
             if (_grabbable != null)
-                _grabbable.customGrabTooltip = "Grab fuel source";
+                _grabbable.customGrabTooltip = "Grab " + (string.IsNullOrWhiteSpace(_label) ? "Fuel source" : _label);
 
             RefreshScanText();
         }
 
         internal void RefreshScanText()
         {
-            if (_scan == null) _scan = GetComponentInChildren<ScanNodeProperties>(true);
+            if (_scan == null)
+            {
+                ScanNodeLabelOverrides.Clear(_scan);
+                _scan = GetComponentInChildren<ScanNodeProperties>(true);
+            }
             if (_scan != null)
             {
-                _scan.headerText = string.IsNullOrWhiteSpace(_label) ? "Fuel source" : _label;
-                _scan.subText = FuelPresentation.Amount(_fuelValue) + " fuel";
+                string header = string.IsNullOrWhiteSpace(_label) ? "Fuel source" : _label;
+                if (_scanSubtext == null || !_scanFuelValue.Equals(_fuelValue))
+                {
+                    _scanFuelValue = _fuelValue;
+                    _scanSubtext = FuelPresentation.Amount(_fuelValue) + " fuel";
+                }
+                _scan.headerText = header;
+                _scan.subText = _scanSubtext;
                 // Keep the actual synchronized sale value independent of fuel units.
                 _scan.scrapValue = _grabbable != null ? _grabbable.scrapValue : _scrapValue;
+                var label = new ScanNodeLabel(header, _scanSubtext, FuelPalette.Gold);
+                if (!ScanNodeLabelOverrides.TryGet(_scan, out ScanNodeLabel current) || current != label)
+                    ScanNodeLabelOverrides.Set(_scan, label);
             }
         }
     }

@@ -1,8 +1,7 @@
 using System;
 namespace Y4NGZCompany.ShipSystems.Fuel
 {
-    // Presentation only: the host debits real fuel once at landing. Each visible
-    // step is one unit, even at low frame rates; fractional endpoints stay exact.
+    // Presentation only: rises show at once; falls count down one unit per step.
     internal sealed class FuelReadoutAnimation
     {
         internal const float StepSeconds = 1f / 30f;
@@ -18,9 +17,10 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             if (!_initialized) { Value = _target = target; _initialized = true; return Value; }
             Value = Math.Min(Value, capacity);
             if (target != _target) { _target = target; _nextStepAt = now; }
-            if (Value != _target && now + .00001f >= _nextStepAt)
+            if (_target > Value) Value = _target;
+            else if (Value > _target && now + .00001f >= _nextStepAt)
             {
-                Value += Math.Sign(_target - Value) * Math.Min(1f, Math.Abs(_target - Value));
+                Value = Math.Max(_target, Value - 1f);
                 _nextStepAt = now + StepSeconds;
             }
             return Value;

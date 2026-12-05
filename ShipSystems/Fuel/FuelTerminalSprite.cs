@@ -11,7 +11,8 @@ namespace Y4NGZCompany.ShipSystems.Fuel
     {
         private static TMP_SpriteAsset _asset;
         private static TMP_Text _text;
-        internal static string Icon => _asset != null ? "<sprite name=\"ship_fuel\" tint=1>" : "FUEL";
+        internal const string IconMarkup = "<sprite name=\"ship_fuel\" tint=1>";
+        internal static string Icon => _asset != null ? IconMarkup : "FUEL";
 
         internal static void Install(Terminal terminal)
         {

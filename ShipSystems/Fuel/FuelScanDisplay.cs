@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Experience.UITheme;
 using HarmonyLib;
 using TMPro;
 using UnityEngine;
@@ -42,6 +43,10 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         internal void ApplyVisible()
         {
             Restore();
+            // Deliberately keep the stock fallback for no reader: optional UI absent,
+            // Vanilla theme, or Scan yielded to a third party. UpdateScanNodes postfix,
+            // LateUpdate and Canvas.preWillRenderCanvases all use this gate.
+            if (ScanNodeLabelOverrides.HasReader) return;
             if (_hud == null) return;
 #if UNITY_EDITOR
             // The authoring project's vanilla scripts are not assembly-publicized.

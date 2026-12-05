@@ -128,6 +128,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         }
         private void OnDisable()
         {
+            _enabledChutes.Remove(this);
             if(_activeDeposit!=null)
             {
                 Vector3 safe=SafeReturnPosition(_activeDeposit);

@@ -21,9 +21,9 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         {
             if (!_registered)
             {
-                SmallItemProperties = BuildFuelLoot("Light Fuel", "Small", 4f, 18);
-                MediumItemProperties = BuildFuelLoot("Dense Fuel", "Medium", 7f, 32);
-                LargeItemProperties = BuildFuelLoot("Natural Fuel", "Large", 12f, 55);
+                SmallItemProperties = BuildFuelLoot("Fuel Can (5 L)", "Small", 4f, 18);
+                MediumItemProperties = BuildFuelLoot("Fuel Can (10 L)", "Medium", 7f, 32);
+                LargeItemProperties = BuildFuelLoot("Fuel Drum (20 L)", "Large", 12f, 55);
                 _registered = true;
             }
 
@@ -37,9 +37,9 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             FuelRuntimeUtility.RegisterItemMetadata("small_fuel_canister", SmallItemProperties);
             FuelRuntimeUtility.RegisterItemMetadata("medium_fuel_canister", MediumItemProperties);
             FuelRuntimeUtility.RegisterItemMetadata("large_fuel_canister", LargeItemProperties);
-            FuelRuntimeUtility.LogItemPrefabDiagnostics("registered Small fuel source", SmallItemProperties);
-            FuelRuntimeUtility.LogItemPrefabDiagnostics("registered Medium fuel source", MediumItemProperties);
-            FuelRuntimeUtility.LogItemPrefabDiagnostics("registered Large fuel source", LargeItemProperties);
+            FuelRuntimeUtility.LogItemPrefabDiagnostics("registered Fuel Can (5 L)", SmallItemProperties);
+            FuelRuntimeUtility.LogItemPrefabDiagnostics("registered Fuel Can (10 L)", MediumItemProperties);
+            FuelRuntimeUtility.LogItemPrefabDiagnostics("registered Fuel Drum (20 L)", LargeItemProperties);
             RegisterInAllItemsList();
         }
 
@@ -125,11 +125,11 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             prop.propBody = body;
             prop.rotateObject = false;
             prop.originalScale = Vector3.one;
-            prop.customGrabTooltip = "Grab fuel source";
+            prop.customGrabTooltip = "Grab " + itemName;
             prop.propColliders = new Collider[] { collider };
             prop.mainObjectRenderer = mainRenderer;
 
-            FuelRuntimeUtility.AddScanNode(root.transform, "ScanNode", itemName.ToUpperInvariant(), Mathf.RoundToInt(fallbackFuel) + " fuel", Vector3.up * (height + 0.22f), new Vector3(1.0f, 1.0f, 1.0f));
+            FuelRuntimeUtility.AddScanNode(root.transform, "ScanNode", itemName, Mathf.RoundToInt(fallbackFuel) + " fuel", Vector3.up * (height + 0.22f), new Vector3(1.0f, 1.0f, 1.0f));
             FuelLootItem fuel = root.AddComponent<FuelLootItem>();
             float fuelValue = (sizeKey == "Small" ? ShipSystemsBootstrap.LightFuelUnits?.Value : sizeKey == "Medium" ? ShipSystemsBootstrap.DenseFuelUnits?.Value : ShipSystemsBootstrap.NaturalFuelUnits?.Value) ?? fallbackFuel;
             int scrapValue = Mathf.Max(0, (sizeKey == "Small" ? ShipSystemsBootstrap.LightFuelSale?.Value : sizeKey == "Medium" ? ShipSystemsBootstrap.DenseFuelSale?.Value : ShipSystemsBootstrap.NaturalFuelSale?.Value) ?? fallbackScrap);
@@ -177,19 +177,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         {
             MeshRenderer pickup = FuelLootAssetLoader.TryCreate(root, sizeKey);
             if (pickup != null) return pickup;
-            if (string.Equals(sizeKey, "Large", StringComparison.OrdinalIgnoreCase))
-            {
-                GameObject authoredVisual = FuelItemAssetLoader.TryInstantiateLargeFuelVisual(root);
-                MeshRenderer authoredRenderer = FuelRuntimeUtility.GetUsableMeshRenderer(authoredVisual);
-                if (authoredRenderer != null)
-                {
-                    authoredVisual.transform.localScale *= 0.62f;
-                    return authoredRenderer;
-                }
-
-                if (authoredVisual != null)
-                    UnityEngine.Object.DestroyImmediate(authoredVisual);
-            }
 
             Material bodyMaterial = CreateMaterial("LGUShipSystems_FuelCanister_Orange", new Color(0.88f, 0.29f, 0.06f, 1f), 0.18f, 0.24f);
             Material capMaterial = CreateMaterial("LGUShipSystems_FuelCanister_DarkCap", new Color(0.08f, 0.09f, 0.09f, 1f), 0.35f, 0.18f);
@@ -326,7 +313,9 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             if (HasSameSpawnPrefabName(existing, item))
                 return true;
 
-            return IsFuelLootPrefab(existing.spawnPrefab) && IsLegacyFuelLootDisplayName(existing.itemName);
+            return (existing.spawnPrefab == null || IsFuelLootPrefab(existing.spawnPrefab))
+                   && item.spawnPrefab != null
+                   && IsFuelLootDisplayName(existing.itemName, item.spawnPrefab.name);
         }
 
         private static bool HasSameSpawnPrefabName(Item existing, Item item)
@@ -343,11 +332,27 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             return prefab != null && prefab.GetComponentInChildren<FuelLootItem>(true) != null;
         }
 
-        private static bool IsLegacyFuelLootDisplayName(string itemName)
+        private static bool IsFuelLootDisplayName(string itemName, string prefabName)
         {
-            return string.Equals(itemName, "Small fuel canister", StringComparison.OrdinalIgnoreCase)
-                   || string.Equals(itemName, "Fuel canister", StringComparison.OrdinalIgnoreCase)
-                   || string.Equals(itemName, "Large fuel source", StringComparison.OrdinalIgnoreCase);
+            // Match aliases only within their size so replacing an old entry
+            // cannot remove the other two fuel items from saved-item slots.
+            switch (prefabName)
+            {
+                case "LGUShipSystems_SmallFuelCanister":
+                    return string.Equals(itemName, "Fuel Can (5 L)", StringComparison.OrdinalIgnoreCase)
+                           || string.Equals(itemName, "Light Fuel", StringComparison.OrdinalIgnoreCase)
+                           || string.Equals(itemName, "Small fuel canister", StringComparison.OrdinalIgnoreCase);
+                case "LGUShipSystems_MediumFuelCanister":
+                    return string.Equals(itemName, "Fuel Can (10 L)", StringComparison.OrdinalIgnoreCase)
+                           || string.Equals(itemName, "Dense Fuel", StringComparison.OrdinalIgnoreCase)
+                           || string.Equals(itemName, "Fuel canister", StringComparison.OrdinalIgnoreCase);
+                case "LGUShipSystems_LargeFuelCanister":
+                    return string.Equals(itemName, "Fuel Drum (20 L)", StringComparison.OrdinalIgnoreCase)
+                           || string.Equals(itemName, "Natural Fuel", StringComparison.OrdinalIgnoreCase)
+                           || string.Equals(itemName, "Large fuel source", StringComparison.OrdinalIgnoreCase);
+                default:
+                    return false;
+            }
         }
 
     }

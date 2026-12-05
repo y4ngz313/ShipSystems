@@ -4,9 +4,12 @@ using System.Collections.Generic;
 using GameNetcodeStuff;
 using Unity.Netcode;
 using UnityEngine;
+using UnityEngine.InputSystem;
 using UnityEngine.Rendering;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.ShipSystems.Layout;
+using Y4NGZCore.Bindings;
+using Y4NGZCore.Modules.Net;
 
 namespace Y4NGZCompany.ShipSystems.Fuel
 {
@@ -18,7 +21,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         private const float IrisSlideDistance = 1.62f;
         private const float FuelItemPollSeconds = 0.30f;
         private const float DoorCoverageScale = 1.12f;
-        private const float FuelItemSinkSeconds = 0.24f;
         internal const float FlameAnchorLocalY = -.9f;
         internal const float HissLoopVolume = 0.55f;
         // Unique name: the blend model has its own "FlameAnchor" that must
@@ -33,7 +35,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         private AudioSource _audio;
         private AudioSource _hissAudio;
         private InteractTrigger _trigger;
-        private ScanNodeProperties _scan;
         private GameObject _pitVoidSurface;
         private Transform _flameAnchor;
         private GameObject _flameRoot;
@@ -71,6 +72,8 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         private bool _flameDiagnosticLogged;
         private bool _doorToggleDiagnosticLogged;
         private bool _isOpen;
+        private InputAction _interactAction;
+        private string _interactToken;
         private float _fuelLevel01;
         private float _doorOpenAmount;
         private float _fuelItemPollTimer;
@@ -78,7 +81,12 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         private AudioClip _openCloseClip;
         private AudioClip _hissClip;
         private int _consumeClipIndex;
-        private readonly HashSet<int> _consumedFuelInstanceIds = new HashSet<int>();
+        // Every enabled chute, so the furniture lookup reads this list instead of a
+        // scene-wide FindObjectsOfType<PlaceableShipObject>: both see exactly the chutes on
+        // active GameObjects. Removed again in OnDisable (FuelChuteController.Deposits.cs).
+        private static readonly List<FuelChuteController> _enabledChutes = new List<FuelChuteController>(2);
+
+        internal static IReadOnlyList<FuelChuteController> EnabledChutes => _enabledChutes;
 
         private void Awake()
         {
@@ -87,6 +95,11 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             ConfigureInteractTrigger();
             SetOpenLocal(false, immediate: true);
             SetFuelLevel01(0f);
+        }
+
+        private void OnEnable()
+        {
+            _enabledChutes.Add(this);
         }
 
         private void Start()
@@ -99,13 +112,18 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
         private void Update()
         {
+            // The tip names the bound Interact key; BindingLabel returns the same token instance until it changes.
+            _interactAction ??= BindingLabel.Vanilla("Interact");
+            if (!ReferenceEquals(BindingLabel.Token(_interactAction), _interactToken))
+                ApplyInteractText();
+
             if (!_isOpen)
             {
                 _fuelItemPollTimer = 0f;
                 return;
             }
 
-            if (IsServerRuntime())
+            if (NetworkRole.IsServerOrNoManager())
             {
                 _fuelItemPollTimer -= Time.deltaTime;
                 if (_fuelItemPollTimer <= 0f)
@@ -139,7 +157,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
         private void FlushOverlappingFuelItems()
         {
-            if (!_isOpen || !IsServerRuntime())
+            if (!_isOpen || !NetworkRole.IsServerOrNoManager())
                 return;
 
             Vector3 halfExtents = Vector3.Scale(DepositTriggerSize, transform.lossyScale) * 0.5f;
@@ -153,7 +171,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
         private void TryConsumeFuelItem(Collider other)
         {
-            if (!_isOpen || _doorOpenAmount < .8f || !IsServerRuntime() || other == null || _activeDeposit != null) return;
+            if (!_isOpen || _doorOpenAmount < .8f || !NetworkRole.IsServerOrNoManager() || other == null || _activeDeposit != null) return;
             var item = other.GetComponentInParent<GrabbableObject>();
             if (!CanDeposit(item) || !IsAtMouth(item)) return;
             if (_rejectedItems.ContainsKey(item.GetInstanceID())) return;
@@ -331,24 +349,20 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
         private void ApplyInteractText()
         {
+            _interactAction ??= BindingLabel.Vanilla("Interact");
+            _interactToken = BindingLabel.Token(_interactAction);
             bool fuelSystemEnabled = ShipSystemsController.IsFuelSystemEnabled();
+            bool tankFull = IsTankFull;
             if (_trigger != null)
             {
                 _trigger.interactable = fuelSystemEnabled;
-                // Vanilla substitutes the player's bound interact key for [LMB] when it
-                // renders a hover/cursor tip; a literal [E] would lie on a rebound key.
-                _trigger.hoverTip = _isOpen ? "Close fuel chute : [LMB]" : "Open fuel chute : [LMB]";
-                if (_owner != null && _owner.Fuel >= _owner.FuelCapacity - .001f)
+                _trigger.hoverTip = (_isOpen ? "Close fuel chute : " : "Open fuel chute : ") + _interactToken;
+                if (tankFull)
                     _trigger.hoverTip += "\nTank Full";
                 _trigger.disabledHoverTip = "[ Fuel chute unavailable ]";
             }
 
-            if (_scan != null)
-            {
-                _scan.headerText = "FUEL CHUTE";
-                // Scan-node subtext gets no key substitution at all, so it stays key-neutral.
-                _scan.subText = _owner != null && _owner.Fuel >= _owner.FuelCapacity - .001f ? "Tank Full" : (_isOpen ? "drop fuel into pit" : "interact to open");
-            }
+            ApplyScanText(_isOpen, tankFull);
         }
 
         private void ResolveVisualReferences()
@@ -359,7 +373,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             if (_referencesResolved && _pitVoidSurface != null && _flameRoot != null && _leftDoor != null && _rightDoor != null && _irisLeft != null && _irisRight != null)
                 return;
 
-            _scan = GetComponentInChildren<ScanNodeProperties>(true);
+            BindScanNode(GetComponentInChildren<ScanNodeProperties>(true));
             Transform pitSurface = FindChild("FuelChute_PitVoidSurface");
             _pitVoidSurface = pitSurface != null ? pitSurface.gameObject : null;
             _irisLeft = pitSurface != null ? FindChild(pitSurface, "FuelChute_IrisLeft") : FindChild("FuelChute_IrisLeft");
@@ -589,8 +603,8 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                 _flameAnchor = anchor.transform;
             }
 
-            // Retire the authored quads even when the bundle is present. That was the
-            // active path in Gale 3 and must not short-circuit vanilla-source discovery.
+            // Retire the authored quads even when the bundle is present: they must not
+            // short-circuit vanilla-source discovery.
             Transform authored = FindChild(_flameAnchor, "FuelChute_FlameRoot");
             if (authored != null) { authored.gameObject.SetActive(false); Destroy(authored.gameObject); }
             Transform existing = FindChild(_flameAnchor, "FuelChute_VanillaThruster");
@@ -713,12 +727,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
             trigger.hoverIcon = player.grabItemIcon;
             trigger.disabledHoverIcon = player.grabItemIcon;
-        }
-
-        private static bool IsServerRuntime()
-        {
-            NetworkManager manager = NetworkManager.Singleton;
-            return manager == null || manager.IsServer;
         }
     }
 
@@ -892,6 +900,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         {
             AudioSource audio = root.AddComponent<AudioSource>();
             audio.spatialBlend = 1f;
+            audio.dopplerLevel = 0f;
             audio.playOnAwake = false;
             audio.minDistance = 1.5f;
             audio.maxDistance = 12f;
@@ -906,6 +915,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             hissAudio.loop = true;
             hissAudio.playOnAwake = false;
             hissAudio.spatialBlend = 1f;
+            hissAudio.dopplerLevel = 0f;
             hissAudio.minDistance = 1.2f;
             hissAudio.maxDistance = 9f;
             hissAudio.volume = FuelChuteController.HissLoopVolume;

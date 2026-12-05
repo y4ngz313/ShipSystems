@@ -6,6 +6,7 @@ using HarmonyLib;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Moons;
 
 namespace Y4NGZCompany.ShipSystems.Fuel
 {
@@ -16,12 +17,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
     /// </summary>
     internal static class MoonFuelOptionalTerminalCompatibility
     {
-        private static readonly string[] CatalogueTypeNames =
-        {
-            "TerminalUtils.Nodes.MoonCatalogue",
-            "TerminalFormatter.Nodes.Moons",
-        };
-
         private static readonly HashSet<MethodBase> PatchedMethods = new HashSet<MethodBase>();
         private static Harmony _harmony;
 
@@ -36,7 +31,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             if (_harmony == null)
                 return;
 
-            foreach (string typeName in CatalogueTypeNames)
+            foreach (string typeName in MoonRowText.CatalogueTypeNames)
             {
                 try
                 {

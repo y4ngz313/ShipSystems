@@ -8,19 +8,19 @@ using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.ShipSystems.Fuel;
 using Y4NGZCompany.ShipSystems.Fuel.Economy;
 using Y4NGZCompany.ShipSystems.Power;
+using Y4NGZCompany.ShipSystems.Turret;
+using Y4NGZCore.Lifecycle;
 
 namespace Y4NGZCompany.ShipSystems.Layout
 {
     internal static class Patches
     {
         // Harmony sorts every postfix on a method by priority, across owners, and only falls
-        // back to registration order between equal priorities. Declaring the priority is what
-        // keeps the Y4NGZ postfixes on SetNewProfitQuota in a fixed order instead of whatever
-        // order the chainloader happened to initialise the plugins in: this rollover refill
-        // first (Priority.First), the quota milestone grants second (Priority.Normal,
-        // Takeover/Patches.cs), the quota-overhaul rewrite last (Priority.Last,
-        // MoonContractPatches.cs). #666: the vote-arming prefix and company-sale hooks that
-        // used to share these patch sites moved to Y4NGZTerminalUpgrades' CommandPatches.
+        // back to registration order between equal priorities. The Y4NGZ postfixes on
+        // SetNewProfitQuota are this rollover refill (Priority.First), Monitor Takeover's deadline
+        // window (Priority.HigherThanNormal), Contracted's quota rewrite (Priority.Last) and
+        // Monitor Takeover's rollover publisher (-10) last; quota milestone grants subscribe to the
+        // publisher's event.
         // Planet-info panel layout. The label column is wide enough for "CONSTELLATION: "
         // to sit beside it, and the value column is placed so the widest realistic pair
         // ("TOTAL" with "AFTER 100/100") still lands inside the 30-column panel.
@@ -29,18 +29,54 @@ namespace Y4NGZCompany.ShipSystems.Layout
         private const int FuelValueColumn = 17;
 
         [HarmonyPatch(typeof(TimeOfDay), nameof(TimeOfDay.SetNewProfitQuota))]
-        [HarmonyPostfix]
+        [HarmonyPrefix]
         [HarmonyPriority(Priority.First)]
-        private static void OnSetNewProfitQuota()
+        private static void BeforeSetNewProfitQuota(TimeOfDay __instance, out int __state)
         {
-            ShipSystemsController.Instance?.OnProfitQuotaRolledOver();
+            __state = __instance != null ? __instance.timesFulfilledQuota : 0;
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "SetShipReadyToLand")]
+        [HarmonyPatch(typeof(TimeOfDay), nameof(TimeOfDay.SetNewProfitQuota))]
         [HarmonyPostfix]
-        private static void OnSetShipReadyToLand()
+        [HarmonyPriority(Priority.First)]
+        private static void OnSetNewProfitQuota(TimeOfDay __instance, int __state)
         {
-            ShipSystemsController.Instance?.OnShipReadyToLand();
+            if (__instance != null)
+                ShipSystemsController.Instance?.OnProfitQuotaRolledOver(__state, __instance.timesFulfilledQuota);
+        }
+
+        // Core's round events this class reacts to, subscribed once from ShipSystemsBootstrap.Initialize.
+        // Order 400: after Core's own subscribers, before the layout controller's (CommandPatches, 500).
+        internal static void SubscribeRoundEvents()
+        {
+            RoundEvents.Subscribe(RoundEvent.ShipReadyToLand, ModuleHarmonyIds.ShipSystems, 400,
+                "ShipSystemsController.OnShipReadyToLand", () => ShipSystemsController.Instance?.OnShipReadyToLand());
+        }
+
+        // Leaving a moon ends a battery outage and removes every Spare Battery. An animation
+        // event, so every peer runs it: the host despawns and broadcasts, a client clears its own effects.
+        [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.ShipHasLeft))]
+        [HarmonyPostfix]
+        private static void OnShipHasLeft()
+        {
+            ShipSystemsController.Instance?.OnShipHasLeft();
+        }
+
+        // A crew loss returns the ship to healthy on every peer; for survivors the outage already
+        // ended at ShipHasLeft. Postfixes, so Contracted's EndOfGameClientRpc prefix captures the
+        // round first. The host runs each twice (send and execute stage).
+        [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.EndOfGameClientRpc))]
+        [HarmonyPostfix]
+        private static void OnEndOfGameClientRpc(StartOfRound __instance)
+        {
+            ShipSystemsController.Instance?.OnEndOfGame(__instance.allPlayersDead);
+        }
+
+        [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.EndPlayersFiredSequenceClientRpc))]
+        [HarmonyPostfix]
+        private static void OnEndPlayersFiredSequenceClientRpc()
+        {
+            ShipSystemsController.Instance?.OnCrewFired();
         }
 
         [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.ChangeLevelServerRpc), new[] { typeof(int), typeof(int) })]
@@ -62,35 +98,98 @@ namespace Y4NGZCompany.ShipSystems.Layout
             GetController()?.CompleteAuthorizedRouteChangeFromServer(levelID, __runOriginal);
         }
 
+        // Vanilla's host takes the credit total the requesting peer computed
+        // (StartOfRound.cs:4378-4382). While Fuel Only Travel is on the host keeps its own total,
+        // so a peer that charged anyway is charged nothing, and ChangeLevelClientRpc hands every
+        // client the host's total. A client's send stage passes its total on unchanged; the host
+        // rewrites it at its execute stage, where it counts. First, so later prefixes, the fuel
+        // authorization above included, see the total vanilla applies.
+        [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.ChangeLevelServerRpc), new[] { typeof(int), typeof(int) })]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static void KeepHostCreditsOnFuelOnlyRoute(ref int newGroupCreditsAmount)
+        {
+            if (!ShipSystemsController.IsFuelOnlyTravelActive())
+                return;
+
+            Terminal terminal = UnityEngine.Object.FindObjectOfType<Terminal>();
+            if (terminal != null)
+                newGroupCreditsAmount = ShipSystemsController.ServerAcceptedRouteCredits(newGroupCreditsAmount, terminal.groupCredits);
+        }
+
+        // DawnLib's Terminal.Awake hook inserts the hidden furniture's entries but stamps index + 1 on each template,
+        // the next unlockable's id, so LethalCCTV's free-terminal ensure would take the console's template for its own.
+        // This prefix, before vanilla's LoadUnlockables, stamps each template with its own index and appends an entry
+        // DawnLib did not insert. Each registry finds its entry by name, so every peer stamps the same index.
+        [HarmonyPatch(typeof(StartOfRound), "Start")]
+        [HarmonyPrefix]
+        private static void BeforeStartOfRoundStart()
+        {
+            ShipFurnitureUnlockable.EnsureAllRegistered();
+        }
+
+        // The turret console's template only: a joiner's scene sync makes copies before Start, and a console copy's
+        // AutoParentToShip.Awake would read DawnLib's index + 1, another entry or none. The fuel chute and the battery
+        // are not stamped here, so a joiner's copies of them keep the id their inactive templates carried: a client
+        // wakes and adopts a chute copy whose id matches, and a copy inactive at its network spawn has
+        // NetworkBehaviours without a network identity.
+        // Whichever of the two Awakes runs second finds StartOfRound.Instance and DawnLib's entry; the first may not,
+        // and then does nothing. A postfix runs after the vanilla body, and DawnLib's hook inserts before it calls that body.
+        [HarmonyPatch(typeof(StartOfRound), "Awake")]
+        [HarmonyPostfix]
+        private static void AfterStartOfRoundAwake()
+        {
+            ShipFurnitureUnlockable.EnsureConsoleRegisteredIfInserted();
+        }
+
+        [HarmonyPatch(typeof(Terminal), "Awake")]
+        [HarmonyPostfix]
+        private static void AfterTerminalAwake()
+        {
+            ShipFurnitureUnlockable.EnsureConsoleRegisteredIfInserted();
+        }
+
         [HarmonyPatch(typeof(StartOfRound), "Start")]
         [HarmonyPostfix]
         private static void OnStartOfRoundStart(StartOfRound __instance)
         {
-            FuelPumpRegistry.EnsureRegistered();
             FuelLootRegistry.EnsureRegistered();
-            FuelChuteFurnitureRegistry.EnsureRegistered();
 
-            // #679: the first point where StartOfRound.levels is final - LethalLevelLoader has
+            // The first point where StartOfRound.levels is final - LethalLevelLoader has
             // injected its moons by now, so this is where the generated per-moon fuel price
             // entries can be created for the moons this profile actually has.
             MoonFuelCatalogue.EnsureBuilt("StartOfRound.Start");
         }
 
-        // #666: the start-lever blocking (votes, queued refits) moved to CommandPatches with
-        // the systems that hold the ship. This side gates only the lever DEPARTURE on power:
-        // autopilot still leaves at end of day even with the battery destroyed.
+        // Every lever departure ends in this RPC. The StartMatchLever prefixes below refuse a pull made
+        // during a power outage before vanilla marks the ship leaving. A request refused here is taken
+        // back: the game that refuses its own player's request clears its own departure (a caller such
+        // as a copy of vanilla's EndGame marks the ship leaving before it sends), and the host tells a
+        // remote requester whose game had not yet applied the outage to take its departure back. The
+        // day-end auto-leave never calls this RPC, so the ship still leaves at midnight with the battery
+        // destroyed. The start lever's refit hold is in CommandPatches.
         [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.EndGameServerRpc))]
         [HarmonyPrefix]
-        private static bool OnEndGameServerRpc()
+        private static bool OnEndGameServerRpc(int playerClientId)
         {
-            return !ShouldBlockShipDeparture();
+            ShipSystemsController controller = GetController();
+            return controller == null || controller.AllowEndGameServerRpc(playerClientId);
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "ShipLeave")]
-        [HarmonyPostfix]
-        private static void OnShipLeave()
+        [HarmonyPatch(typeof(StartMatchLever), nameof(StartMatchLever.LeverAnimation))]
+        [HarmonyPrefix]
+        private static bool OnLeverAnimation(StartMatchLever __instance)
         {
-            ShipSystemsController.Instance?.OnShipLeaving();
+            ShipSystemsController controller = GetController();
+            return controller == null || controller.AllowLeverAnimation(__instance);
+        }
+
+        [HarmonyPatch(typeof(StartMatchLever), nameof(StartMatchLever.EndGame))]
+        [HarmonyPrefix]
+        private static bool OnLeverEndGame(StartMatchLever __instance)
+        {
+            ShipSystemsController controller = GetController();
+            return controller == null || controller.AllowLeverEndGame(__instance);
         }
 
         [HarmonyPatch(typeof(GameNetworkManager), nameof(GameNetworkManager.Disconnect))]
@@ -98,21 +197,6 @@ namespace Y4NGZCompany.ShipSystems.Layout
         private static void OnDisconnect()
         {
             ShipSystemsController.Instance?.OnDisconnected();
-
-            // #610: every monitor presentation ends with the session, whether or not its owner
-            // got to say so — a coroutine killed by the scene change never reaches its release.
-            // This is the ship-layout owner's patch, so it is the neutral place to sweep: it is
-            // not behind any single presentation module's enable flag. Surface registrations,
-            // the layout subscription and the claim probes deliberately survive; they are
-            // plugin-lifetime and nothing re-establishes them per lobby.
-            //
-            // Safe for the monitor row specifically: a blanket release restores the row's
-            // pre-claim materials and leaves its lease handle unheld, and the row's next
-            // BeginBanner/BeginTakeover re-acquires cleanly because TryAcquireRowLease's
-            // same-owner fast path tests IsActive, which a released lease fails.
-            int released = Y4NGZCore.Modules.Monitor.MonitorArbiter.ReleaseAllLeases("disconnect");
-            if (released > 0)
-                ShipSystemsBootstrap.Log?.LogInfo($"[ShipLayout] Released {released} monitor lease(s) on disconnect.");
         }
 
         [HarmonyPatch(typeof(GameNetworkManager), "Start")]
@@ -120,10 +204,10 @@ namespace Y4NGZCompany.ShipSystems.Layout
         private static void OnGameNetworkManagerStart()
         {
             SpareBatteryItemRegistry.EnsureRegistered();
-            FuelPumpRegistry.EnsureRegistered();
             FuelLootRegistry.EnsureRegistered();
-            FuelSourceSpawner.EnsureRegistered();
             FuelChuteFurnitureRegistry.EnsureRegistered();
+            BatteryFurnitureRegistry.EnsureRegistered();
+            TurretConsoleFurnitureRegistry.EnsureRegistered();
         }
 
         [HarmonyPatch(typeof(Terminal), nameof(Terminal.BeginUsingTerminal))]
@@ -136,18 +220,17 @@ namespace Y4NGZCompany.ShipSystems.Layout
 
             if (controller.ShouldBlockShipInteraction(__instance != null ? __instance.transform : null))
             {
-                controller.NotifyBlockedShipInteraction();
                 return false;
             }
 
-            if (!controller.TrySpendTerminalBootPower())
+            if (!controller.CanBootTerminal())
             {
-                HUDManager.Instance?.DisplayTip("SHIP POWER LOW", "Terminal boot denied until ship power is restored.", isWarning: true);
+                HUDManager.Instance?.DisplayTip("SHIP POWER OFFLINE", "Terminal boot denied until ship power is restored.", isWarning: true);
                 return false;
             }
 
             MoonFuelOptionalTerminalCompatibility.EnsurePatched();
-            FuelPumpRegistry.InjectIntoTerminal(__instance);
+            MoonsPlusFuelLabelPatch.EnsurePatched(__instance);
             return true;
         }
 
@@ -155,9 +238,12 @@ namespace Y4NGZCompany.ShipSystems.Layout
         [HarmonyPostfix]
         private static void OnTerminalStart(Terminal __instance)
         {
-            FuelPumpRegistry.InjectIntoTerminal(__instance);
+            // Ship Systems declares no TerminalStuff soft dependency, so the load order is
+            // unknown; this retry and the one in BeginUsingTerminal are the real binding path,
+            // and this one also hands the adapter its text component.
+            MoonsPlusFuelLabelPatch.EnsurePatched(__instance);
 
-            // #679: a second additive pass. Some moon loaders finish populating the catalogue
+            // A second additive pass. Some moon loaders finish populating the catalogue
             // after StartOfRound.Start; EnsureBuilt only binds moons it has not already seen,
             // so running it twice costs one dictionary probe per moon.
             MoonFuelCatalogue.EnsureBuilt("Terminal.Start");
@@ -184,7 +270,6 @@ namespace Y4NGZCompany.ShipSystems.Layout
         [HarmonyPostfix]
         private static void OnShipLandedMiscEventsPostfix()
         {
-            FuelSourceSpawner.TrySpawnCurrentLevelSource();
             FuelMonitorDisplay.LandingDoorsOpened();
             ShipSystemsController.Instance?.OnShipLanded();
             ShipSystemsController.Instance?.EnsureInteriorSpareBatteryForRound();
@@ -197,19 +282,6 @@ namespace Y4NGZCompany.ShipSystems.Layout
         {
             if (node == null)
                 return true;
-
-            // The pump stays registered so buy indexes match across peers; the purchase
-            // itself is what the fuel toggle withholds.
-            if (!ShipSystemsController.IsFuelSystemEnabled() && FuelPumpRegistry.IsPumpBuyNode(node))
-            {
-                if (__instance != null)
-                    __instance.useCreditsCooldown = false;
-                HUDManager.Instance?.DisplayTip(
-                    "ITEM UNAVAILABLE",
-                    "The Company is not supplying fuel pumps on this contract.",
-                    isWarning: true);
-                return false;
-            }
 
             if (node.buyRerouteToMoon < 0 || node.buyRerouteToMoon == -2)
                 return true;
@@ -231,6 +303,30 @@ namespace Y4NGZCompany.ShipSystems.Layout
             return false;
         }
 
+        // While Fuel Only Travel is on, a route's confirm node reads as free for this one
+        // purchase call, so vanilla prices it at 0 (Terminal.cs:713-715) and charges nothing. The
+        // node keeps its own price outside the call: another mod's price survives, and turning the
+        // setting off shows it again. First, so the fuel gate above and other mods' prefixes see
+        // the free node.
+        [HarmonyPatch(typeof(Terminal), "LoadNewNodeIfAffordable")]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static void ClearRouteCreditsForPurchase(TerminalNode node, out int __state)
+        {
+            __state = 0;
+            if (node != null && FuelOnlyTravelPolicy.IsRouteConfirm(node.buyRerouteToMoon))
+                __state = FuelOnlyTravelPolicy.ZeroForCall(ref node.itemCost, ShipSystemsController.IsFuelOnlyTravelActive());
+        }
+
+        // A finalizer, so the price comes back even when a prefix skips vanilla or vanilla throws.
+        [HarmonyPatch(typeof(Terminal), "LoadNewNodeIfAffordable")]
+        [HarmonyFinalizer]
+        private static void RestoreRouteCreditsAfterPurchase(TerminalNode node, int __state)
+        {
+            if (node != null)
+                FuelOnlyTravelPolicy.RestoreAfterCall(ref node.itemCost, __state);
+        }
+
         [HarmonyPatch(typeof(Terminal), "TextPostProcess")]
         [HarmonyPostfix]
         [HarmonyPriority(Priority.Last)]
@@ -244,7 +340,7 @@ namespace Y4NGZCompany.ShipSystems.Layout
             if (controller == null)
                 return;
 
-            // #679: the moons catalogue gets a per-moon fuel tag. This lives on the fuel owner's
+            // The moons catalogue gets a per-moon fuel tag. This lives on the fuel owner's
             // own TextPostProcess postfix rather than in the contracts module, so the contracts
             // side keeps no dependency on Ship Systems in either direction - the same seam that
             // already puts the planet-info fuel panel on this screen.
@@ -254,13 +350,11 @@ namespace Y4NGZCompany.ShipSystems.Layout
                 return;
             }
 
-            // #685: the route-confirm node carries buyRerouteToMoon AND, on profiles whose moon
-            // loader wires the planet preview to it, displayPlanetInfo. The planet-info branch
-            // used to be tested first, so it claimed the confirmation screen and rebuilt it as a
-            // panel: that builder treats source line 0 as a heading and inserts its block after
-            // it, which on the confirm node is the middle of the vanilla sentence ("...is $0.
-            // It is" | "currently mild weather on this moon."). Routing is checked first now, so
-            // the confirmation is only ever appended to, never re-laid-out.
+            // The route-confirm node carries buyRerouteToMoon AND, on profiles whose moon loader
+            // wires the planet preview to it, displayPlanetInfo. Routing is checked first, so the
+            // confirmation is only ever appended to, never rebuilt as a panel: the panel builder
+            // treats source line 0 as a heading and inserts its block after it, which on the
+            // confirm node is the middle of the vanilla sentence.
             if (node.buyRerouteToMoon >= 0 && node.buyRerouteToMoon != -2)
             {
                 ShipFuelQuote quote = controller.GetServerRouteQuote(node.buyRerouteToMoon);
@@ -271,32 +365,36 @@ namespace Y4NGZCompany.ShipSystems.Layout
 
             if (node.displayPlanetInfo >= 0)
             {
-                // #685 belt and braces: a confirmation prompt is a sentence, not a panel. If a
+                // A confirmation prompt is a sentence, not a panel. If a
                 // terminal mod hands one to us without buyRerouteToMoon set, leave it alone
                 // rather than break the sentence across a fuel grid.
                 if (IsRouteConfirmText(__result))
                     return;
 
                 ShipFuelQuote quote = controller.GetServerRouteQuote(node.displayPlanetInfo);
-                // #679: the same one binding hides the fuel figures on both moon screens.
+                // The same one binding hides the fuel figures on both moon screens.
                 if (quote.FuelSystemAvailable && ShowFuelOnMoonScreens)
                     __result = BuildPlanetInfoFuelText(__result, quote);
             }
         }
 
-        [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.SetShipDoorsClosed))]
+        // A route's info and confirm text quote its price as [totalCost], the total vanilla
+        // last computed (Terminal.cs:491 and 607-609). While Fuel Only Travel is on that reads $0 for
+        // this one call, in the vanilla terminal and in the custom terminal's route text alike.
+        [HarmonyPatch(typeof(Terminal), "TextPostProcess")]
         [HarmonyPrefix]
-        private static void OnSetShipDoorsClosedPrefix(bool closed, out bool __state)
+        [HarmonyPriority(Priority.First)]
+        private static void ShowRouteTotalAsFree(TerminalNode node, ref int ___totalCostOfItems, out int __state)
         {
-            __state = StartOfRound.Instance != null && StartOfRound.Instance.hangarDoorsClosed;
+            __state = 0;
+            if (node != null && FuelOnlyTravelPolicy.IsRouteNode(node.buyRerouteToMoon))
+                __state = FuelOnlyTravelPolicy.ZeroForCall(ref ___totalCostOfItems, ShipSystemsController.IsFuelOnlyTravelActive());
         }
 
-        [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.SetShipDoorsClosed))]
-        [HarmonyPostfix]
-        private static void OnSetShipDoorsClosedPostfix(bool closed, bool __state)
-        {
-            ShipSystemsController.Instance?.OnShipDoorsToggled(closed, __state);
-        }
+        [HarmonyPatch(typeof(Terminal), "TextPostProcess")]
+        [HarmonyFinalizer]
+        private static void RestoreRouteTotal(ref int ___totalCostOfItems, int __state) =>
+            FuelOnlyTravelPolicy.RestoreAfterCall(ref ___totalCostOfItems, __state);
 
         [HarmonyPatch(typeof(InteractTrigger), "Interact")]
         [HarmonyPrefix]
@@ -309,7 +407,6 @@ namespace Y4NGZCompany.ShipSystems.Layout
             if (!controller.ShouldBlockShipInteraction(__instance != null ? __instance.transform : null))
                 return true;
 
-            controller.NotifyBlockedShipInteraction();
             return false;
         }
 
@@ -330,29 +427,19 @@ namespace Y4NGZCompany.ShipSystems.Layout
 
             TextMeshProUGUI cursorTip = __instance.cursorTip;
             if (cursorTip != null)
-                cursorTip.text = "Emergency protocol active";
+                cursorTip.text = ShipSystemsController.NoShipPowerTip;
         }
 
-        private static bool ShouldBlockShipDeparture()
-        {
-            ShipSystemsController controller = GetController();
-            if (controller == null || !controller.ShouldBlockShipDeparture())
-                return false;
-
-            HUDManager.Instance?.DisplayTip("SHIP LOCKED", controller.GetShipLockReason(), isWarning: true);
-            return true;
-        }
+        internal static bool ShowFuelOnMoonScreens =>
+            ShipSystemsBootstrap.ShowFuelInMoonCatalogue == null
+            || ShipSystemsBootstrap.ShowFuelInMoonCatalogue.Value;
 
         /// <summary>
-        /// #679: appends "[FUEL n]" (or "[FUEL FREE]" for a blacklisted or Company moon) to each
+        /// Appends "[FUEL n]" (or "[FUEL FREE]" for a blacklisted or Company moon) to each
         /// row of the vanilla moons catalogue. Rows are matched by moon name in
         /// <see cref="MoonFuelCatalogueTagFormatter"/>, so a reordered or filtered list from LLL,
         /// General Improvements or a terminal formatter still prices the right moon.
         /// </summary>
-        private static bool ShowFuelOnMoonScreens =>
-            ShipSystemsBootstrap.ShowFuelInMoonCatalogue == null
-            || ShipSystemsBootstrap.ShowFuelInMoonCatalogue.Value;
-
         internal static string AddMoonCatalogueFuelTags(string text, bool detailRows = false)
         {
             if (!ShowFuelOnMoonScreens || !ShipSystemsController.IsFuelSystemEnabled())
@@ -390,7 +477,7 @@ namespace Y4NGZCompany.ShipSystems.Layout
 
         /// <summary>
         /// The vanilla "moons" keyword's node, identified the same two ways the contracts
-        /// catalogue patch identifies it (#674): by node name, and by the keyword's own
+        /// catalogue patch identifies it: by node name, and by the keyword's own
         /// <c>specialKeywordResult</c> for terminal mods that rename the node.
         /// </summary>
         private static bool IsMoonCatalogueNode(Terminal terminal, TerminalNode node)
@@ -431,14 +518,13 @@ namespace Y4NGZCompany.ShipSystems.Layout
 
             // The heading, the routing block and the vanilla body each get their own band,
             // so the screen reads as three sections instead of one stack of similar lines.
-            // The band costs the line the old blank spacer used, keeping the same budget.
+            // Each band is one line of the panel's line budget.
             AddWrapped(output, FirstNonEmpty(source) ?? "ORBITING:", width, maxLines);
             AddRule(output, width, maxLines);
 
-            // #683: no constellations mod, no constellation line. The fuel system still
-            // groups moons internally so it can bill an entry cost once, but that bucket is
-            // not a place, and printing its key here named a constellation the profile did
-            // not have.
+            // No constellations mod, no constellation line. The fuel system still groups moons
+            // internally so it can bill an entry cost once, but that bucket is not a place, and
+            // printing its key here would name a constellation the profile does not have.
             if (ShowConstellation(quote))
             {
                 AddWrapped(output, ConstellationLabelPrefix
@@ -477,17 +563,17 @@ namespace Y4NGZCompany.ShipSystems.Layout
         }
 
         /// <summary>
-        /// #685: the route confirmation is a sentence the player is reading, so everything this
+        /// The route confirmation is a sentence the player is reading, so everything this
         /// adds is placed after it, in one block, ahead of the CONFIRM/DENY prompt. The fuel
         /// half is a single line — current tank and what this route costs — because the
-        /// per-leg breakdown belongs on the planet-info panel, which still carries it.
+        /// per-leg breakdown belongs on the planet-info panel, which carries it.
         /// </summary>
         private static string AppendRoutingFuelText(string text, ShipFuelQuote quote)
         {
             if (text.IndexOf(RouteFuelLinePrefix, StringComparison.OrdinalIgnoreCase) >= 0)
                 return text;
 
-            // #683: the constellation block only exists when a constellations mod does. Its
+            // The constellation block only exists when a constellations mod does. Its
             // description is the constellation's own configured text, so the confirmation says
             // where the ship is going rather than only naming it.
             string constellationBlock = string.Empty;
@@ -541,7 +627,7 @@ namespace Y4NGZCompany.ShipSystems.Layout
         }
 
         /// <summary>
-        /// #685: places an addition after the whole vanilla sentence and before the
+        /// Places an addition after the whole vanilla sentence and before the
         /// "Please CONFIRM or DENY." prompt, so the prompt stays the last thing on screen.
         /// Falls back to appending when no prompt is found (the post-purchase routing node).
         /// </summary>
@@ -677,10 +763,10 @@ namespace Y4NGZCompany.ShipSystems.Layout
         }
 
         /// <summary>
-        /// #683: whether this quote's constellation is a real one the player's profile has.
+        /// Whether this quote's constellation is a real one the player's profile has.
         /// The fuel system always groups moons -- it needs a bucket to bill entry fuel once
         /// against -- but a bucket invented in the absence of a constellations mod is not a
-        /// place, and the screens used to print its key as if it were.
+        /// place, so its key is never printed as one.
         /// </summary>
         private static bool ShowConstellation(ShipFuelQuote quote)
         {
@@ -727,9 +813,6 @@ namespace Y4NGZCompany.ShipSystems.Layout
 
         private static ShipSystemsController GetController()
         {
-            if (ShipSystemsBootstrap.Enabled != null && !ShipSystemsBootstrap.Enabled.Value)
-                return null;
-
             ShipSystemsController.EnsureInstance();
             return ShipSystemsController.Instance;
         }

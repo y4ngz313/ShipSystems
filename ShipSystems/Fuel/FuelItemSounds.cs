@@ -12,6 +12,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             if (audio == null) audio = root.AddComponent<AudioSource>();
             audio.playOnAwake = false;
             audio.spatialBlend = 1f;
+            audio.dopplerLevel = 0f;
             audio.minDistance = 1f;
             audio.maxDistance = 12f;
             audio.rolloffMode = AudioRolloffMode.Logarithmic;

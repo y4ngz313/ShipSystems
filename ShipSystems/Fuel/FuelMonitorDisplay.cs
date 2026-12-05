@@ -2,19 +2,18 @@ using System;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Rendering;
-using UnityEngine.Rendering.HighDefinition;
-using UnityEngine.UI;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core.Compat;
 using Y4NGZCompany.ShipSystems.Layout;
 using Y4NGZCompany.ShipSystems.Rendering;
+using Y4NGZCore.Diagnostics;
 using Y4NGZCore.Modules.Monitor;
 
 namespace Y4NGZCompany.ShipSystems.Fuel
 {
     /// <summary>
     /// The ship fuel readout, rendered so that it looks like it belongs to whatever monitor
-    /// wall the player actually has (#676, restyled in #678).
+    /// wall the player actually has.
     ///
     /// <para><b>Three hosts, auto-detected, no config for the look.</b></para>
     /// <list type="number">
@@ -30,14 +29,14 @@ namespace Y4NGZCompany.ShipSystems.Fuel
     /// allows.</description></item>
     /// <item><description><b>No monitor-wall mod at all.</b>
     /// <see cref="VanillaFuelMonitorPanel"/> clones the stock profit-quota screen onto a spare
-    /// vanilla monitor face. See that class for why it cannot bring back #659.</description></item>
+    /// vanilla monitor face. See that class for why it writes no material.</description></item>
     /// </list>
     ///
-    /// <para><b>The #659 boundary, restated.</b> The white-screen flood came from the deleted
-    /// ShipPowerDisplay writing cloned materials directly — <c>new Material(source)</c>,
-    /// <c>sharedMaterial =</c>, and an unconditional forced-white <c>_EmissiveColor</c> plus
-    /// <c>EnableKeyword</c>. None of the three paths above does any of that. Under GI the only
-    /// thing this assembly ever hands the hardware is a <see cref="RenderTexture"/> passed to
+    /// <para><b>No material writes.</b> Writing monitor materials directly —
+    /// <c>new Material(source)</c>, <c>sharedMaterial =</c>, or an unconditional forced-white
+    /// <c>_EmissiveColor</c> plus <c>EnableKeyword</c> — floods the screens white, and none of the
+    /// three paths above does any of that. Under GI the only thing this assembly ever hands the
+    /// hardware is a <see cref="RenderTexture"/> passed to
     /// <see cref="GeneralImprovementsMonitorPropertyBlock.Apply"/>, which gates the emissive push
     /// behind the material's own <c>_EMISSIVE_COLOR_MAP</c> keyword — and on the text path, not
     /// even that. The vanilla path is UI graphics on the ship's own canvas and is reachable only
@@ -46,8 +45,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
     /// </summary>
     internal sealed partial class FuelMonitorDisplay
     {
-        internal const string OwnerId = "Y4NGZShipSystems:FuelMonitor";
-
         private const int RenderWidth = 320;
         private const int RenderHeight = 256;
         private const float RebindSeconds = 0.10f;
@@ -59,15 +56,14 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         /// fighting them at the property-block layer. The full-screen takeover, the round-end
         /// performance report and any safety message all sit at or above it.
         ///
-        /// <para><b>#682: the quota announcement is deliberately NOT in this set any more.</b>
-        /// It was, from back when the reward presentation repainted every surface. Since #680
-        /// (commit 500811b) it binds only the three large lower monitors and the map screen —
+        /// <para><b>The quota announcement is deliberately not in this set.</b> It binds only
+        /// the three large lower monitors and the map screen —
         /// <c>GeneralImprovementsMonitors.EnumerateAnnouncementSurfaces</c> — so a fuel readout
         /// on one of the small upper slots is not a surface it wants. Standing down for it
-        /// anyway cleared GI's text canvas and left an empty navy screen beside a presentation
-        /// that had no use for it. The slot-level overlap that <em>can</em> still happen is
-        /// answered precisely by <see cref="YieldsToAnnouncementOverlay"/> instead of by a
-        /// wall-wide priority threshold.</para>
+        /// would clear GI's text canvas and leave an empty navy screen beside a presentation
+        /// that has no use for it. The slot-level overlap that <em>can</em> happen is answered
+        /// by <see cref="YieldsToAnnouncementOverlay"/> instead of by a wall-wide priority
+        /// threshold.</para>
         /// </summary>
         private const MonitorPriority StandDownAtOrAbove = MonitorPriority.QuotaTakeover;
 
@@ -77,27 +73,42 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         private readonly int _ownerToken = GeneralImprovementsMonitorPropertyBlock.NextOwnerToken();
         private readonly VanillaFuelMonitorPanel _vanillaPanel = new VanillaFuelMonitorPanel();
 
-        private GameObject _rigRoot;
-        private Camera _rigCamera;
-        private Canvas _canvas;
-        private RenderTexture _renderTexture;
-        private TextMeshProUGUI _rigText;
+        private readonly OffscreenTextRig _rig =
+            new OffscreenTextRig("FuelMonitor", OffscreenRigSlot.PowerFuel, RenderWidth, RenderHeight);
 
         private GeneralImprovementsMonitorPropertyBlock _slotBinding;
         private MeshRenderer _boundRenderer;
         private int _boundMaterialIndex;
         private bool _slotHostsText;
 
-        private MonitorLease _lease;
+        private readonly FuelMonitorLease _lease;
         private float _nextRebindAt;
         private int _lastPercent = -1;
         private string _body;
+        // BuildBody's inputs at the last build: an unchanged reading reuses the string.
+        private string _builtBody;
+        private float _builtFuel;
+        private float _builtCapacity;
+        private int _builtPercent;
+        private bool _builtColors;
+        private bool _builtIcons;
         private bool _standingDown;
         private string _standDownReason = string.Empty;
         private bool _loggedMissingSlot;
-        private bool _loggedRibbonCollision;
         private bool _loggedOccupiedSlot;
         private string _resolvedSlotName = string.Empty;
+        private bool _audioPrewarmed;
+        private bool _firstBuildComplete;
+        private int _buildStageFrame = -1;
+        private int _buildFrames;
+        private double _buildMilliseconds;
+        private double _largestBuildStageMilliseconds;
+        internal bool FirstBuildComplete => _firstBuildComplete;
+
+        private FuelMonitorDisplay()
+        {
+            _lease = new FuelMonitorLease(OnDisplaced);
+        }
 
         internal static FuelMonitorDisplay Instance => _instance;
 
@@ -145,8 +156,31 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                     ReleaseEverything();
                     return;
                 }
+                if (_buildStageFrame == Time.frameCount) return;
+                if (!HostAvailable)
+                {
+                    // A foreign wall with no active GI host does not expose stock faces we own.
+                    ReleaseEverything();
+                    return;
+                }
 
-                ShipSystemsController.Instance?.PrewarmFuelMonitorAudio();
+                if (!_audioPrewarmed)
+                {
+                    long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                    ShipSystemsController.Instance?.PrewarmFuelMonitorAudio();
+                    _audioPrewarmed = true;
+                    RecordBuildStage("AudioPrewarm", start);
+                    return;
+                }
+                if (!FuelMonitorTankSprite.BuildComplete)
+                {
+                    long spriteStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                    if (FuelMonitorTankSprite.AdvanceBuild(out string spriteStage))
+                    {
+                        RecordBuildStage(spriteStage, spriteStart);
+                        return;
+                    }
+                }
                 if (_countdownSource != null) _countdownSource.transform.position = SoundPosition;
 
                 if (GeneralImprovementsMonitors.BetterMonitorsActive)
@@ -157,15 +191,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                     return;
                 }
 
-                if (FuelMonitorHost.ForeignMonitorWallPresent)
-                {
-                    // A wall mod is installed but its replacement meshes are not up — GI with
-                    // UseBetterMonitors off, or a group mid-rebuild. Either way the stock faces
-                    // are not ours, and this is exactly the state #659 left behind.
-                    ReleaseEverything();
-                    return;
-                }
-
                 TickVanilla();
             }
             catch (Exception ex)
@@ -173,7 +198,41 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                 ShipSystemsBootstrap.Log?.LogWarning(
                     $"[LGUShipSystems.FuelMonitor] Tick failed; standing down. {ex.GetType().Name}: {ex.Message}");
                 ReleaseEverything();
+                _rig.Destroy();
             }
+        }
+
+        private void RecordBuildStage(string stage, long start)
+        {
+            double milliseconds = (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000d /
+                System.Diagnostics.Stopwatch.Frequency;
+            _buildStageFrame = Time.frameCount;
+            if (!_firstBuildComplete)
+            {
+                _buildFrames++;
+                _buildMilliseconds += milliseconds;
+                _largestBuildStageMilliseconds = Math.Max(_largestBuildStageMilliseconds, milliseconds);
+            }
+            ShipSystemsBootstrap.Log?.LogInfo(
+                $"[LGUShipSystems.Perf] FuelMonitor.Stage.{stage} frame={Time.frameCount} took {milliseconds:0.00}ms.");
+        }
+
+        private void ReportFirstRender(long start)
+        {
+            if (_firstBuildComplete) return;
+            RecordBuildStage("FirstRender", start);
+            _firstBuildComplete = true;
+            ShipSystemsBootstrap.Log?.LogInfo(
+                $"[LGUShipSystems.Perf] FuelMonitor first build: {_buildMilliseconds:0.00}ms over {_buildFrames} frame(s) (largestFrame={_largestBuildStageMilliseconds:0.00}ms).");
+        }
+
+        private bool PrepareMonitorAudio()
+        {
+            if (_countdownSource != null) return false;
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            PrepareCountdownSource();
+            RecordBuildStage("AudioSource", start);
+            return true;
         }
 
         // ---- host: GeneralImprovements ---------------------------------------------------
@@ -181,7 +240,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         private void TickGeneralImprovements()
         {
             EnsureSurfaceRegistered();
-            EnsureLease();
+            _lease.Ensure();
 
             if (ShouldStandDown())
             {
@@ -201,6 +260,8 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
             _standingDown = false;
             MaintainSlotBinding();
+            if (_buildStageFrame == Time.frameCount || _boundRenderer == null) return;
+            if (PrepareMonitorAudio()) return;
             RefreshContent();
         }
 
@@ -210,10 +271,10 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         {
             // Nothing GI-shaped may be held while the stock wall is the host.
             ReleaseGeneralImprovementsSlot();
-            DestroyRig();
+            _rig.Destroy();
 
             EnsureSurfaceRegistered();
-            EnsureLease();
+            _lease.Ensure();
 
             if (ShouldStandDown())
             {
@@ -223,20 +284,33 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             }
 
             _standingDown = false;
+            if (!_vanillaPanel.IsBuilt)
+            {
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (_vanillaPanel.AdvanceBuild(out string stage))
+                    RecordBuildStage(stage, start);
+                return;
+            }
+            if (PrepareMonitorAudio()) return;
+            long renderStart = _firstBuildComplete ? 0L : System.Diagnostics.Stopwatch.GetTimestamp();
             if (!TryReadFuel(out float fill01)) return;
 
             int percent = Mathf.RoundToInt(fill01 * 100f);
-            string nextBody = BuildBody(percent);
+            string nextBody = CurrentBody(percent);
             if (nextBody != _body || _lastPercent < 0)
             {
                 _lastPercent = percent;
-                _body = BuildBody(percent);
+                _body = nextBody;
             }
 
             // Unconditional, and cheap by construction: Show is two reference checks, two bool
             // compares and one string compare. It has to run every tick because it is also what
             // brings the panel back after a stand-down, which can end on an unchanged reading.
-            if (_body != null) _vanillaPanel.Show(_body);
+            if (_body != null)
+            {
+                _vanillaPanel.Show(_body);
+                ReportFirstRender(renderStart);
+            }
         }
 
         /// <summary>
@@ -247,8 +321,8 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         ///
         /// <para>Each clause names a reason the readout would be invisible or would fight
         /// somebody for pixels. A presentation that leaves this slot alone — the quota
-        /// announcement on the large monitors, since #680 — matches none of them and the
-        /// readout stays up, which is #682.</para>
+        /// announcement on the large monitors — matches none of them and the readout stays
+        /// up.</para>
         /// </summary>
         private bool ShouldStandDown()
         {
@@ -269,8 +343,9 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                 return true;
             }
 
-            // Somebody stronger took monitor.power itself.
-            if (_lease != null && _lease.IsActive && !_lease.IsWinner)
+            // Somebody stronger took monitor.power itself. Held-but-not-winner: the arbiter keeps
+            // the lease suspended and hands the surface back when that claimant leaves.
+            if (_lease.OutrankedByStrongerClaimant)
             {
                 _standDownReason = "a stronger claimant holds the power-monitor surface";
                 return true;
@@ -279,12 +354,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             if (YieldsToAnnouncementOverlay())
             {
                 _standDownReason = "the configured slot is one of the announcement screens";
-                return true;
-            }
-
-            if (CollidesWithRibbonRow())
-            {
-                _standDownReason = "the configured slot belongs to the monitor row ribbon";
                 return true;
             }
 
@@ -300,8 +369,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         /// they do not is a player who pointed <c>FuelMonitorGeneralImprovementsSlot</c> at one
         /// of the large announcement screens. Then the announcement's property-block lease and
         /// this one's are on the same renderer, both re-applying on a 0.10s cadence, and the
-        /// weaker claimant has to step aside. Same shape as
-        /// <see cref="CollidesWithRibbonRow"/>: ask the arbiter who owns the surface, then ask
+        /// weaker claimant has to step aside. Ask the arbiter who owns the surface, then ask
         /// the GI bridge whether this renderer is in that surface's set. Neither question names
         /// the feature on the other side of the DLL split.</para>
         ///
@@ -310,7 +378,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         /// face through a renderer-local block, and the readout is simply underneath it and
         /// intact when the block is released. Clearing the canvas there would blank the screen
         /// for the announcement's duration <em>and</em> for however long it takes the reading to
-        /// change afterwards — the #682 failure, reintroduced one layer down.</para>
+        /// change afterwards.</para>
         /// </summary>
         private bool YieldsToAnnouncementOverlay()
         {
@@ -329,56 +397,11 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             return false;
         }
 
-        /// <summary>
-        /// The monitor row leases the UPPER small-screen ribbon. A configured slot inside that
-        /// ribbon would be painted by both features every tick, so the fuel monitor yields and
-        /// says so once — a config problem, not a runtime one.
-        /// </summary>
-        private bool CollidesWithRibbonRow()
-        {
-            if (!MonitorArbiter.IsSurfaceRegistered(MonitorSurfaces.MonitorRow)) return false;
-            if (!MonitorArbiter.TryGetOwner(MonitorSurfaces.MonitorRow, out _)) return false;
-            if (_boundRenderer == null) return false;
-
-            var ribbon = GeneralImprovementsMonitors.EnumerateRibbonRow();
-            for (int i = 0; i < ribbon.Count; i++)
-            {
-                if (ribbon[i].Renderer != _boundRenderer) continue;
-                if (!_loggedRibbonCollision)
-                {
-                    _loggedRibbonCollision = true;
-                    ShipSystemsBootstrap.Log?.LogWarning(
-                        $"[LGUShipSystems.FuelMonitor] Configured slot '{_resolvedSlotName}' is part of the " +
-                        "monitor row ribbon, which already owns it; the fuel monitor is standing down. " +
-                        "Pick a bottom-row slot (Screen7..Screen12) instead.");
-                }
-                return true;
-            }
-            return false;
-        }
-
         private static void EnsureSurfaceRegistered()
         {
             if (_surfaceRegistered) return;
             _surfaceRegistered = MonitorArbiter.RegisterSurface(
                 MonitorSurfaces.PowerMonitor, new SurfaceBinding());
-        }
-
-        private void EnsureLease()
-        {
-            if (_lease != null && _lease.IsActive) return;
-
-            _lease = MonitorArbiter.Acquire(
-                new MonitorLeaseRequest(
-                    OwnerId,
-                    MonitorSurfaces.PowerMonitor,
-                    MonitorPriority.Ambient,
-                    reason: "ship fuel readout",
-                    displaced: OnDisplaced),
-                out MonitorLeaseOutcome outcome);
-
-            if (outcome != MonitorLeaseOutcome.Granted && outcome != MonitorLeaseOutcome.Deferred)
-                _lease = null;
         }
 
         /// <summary>
@@ -396,9 +419,14 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                 ReleaseGeneralImprovementsSlot();
                 _vanillaPanel.Hide();
             }
-            catch
+            catch (Exception ex)
             {
                 // A displaced callback must never throw.
+                if (LogGate.Once("ShipSystems.FuelMonitor.displaced"))
+                    ShipSystemsBootstrap.Log?.LogWarning(
+                        $"[LGUShipSystems.FuelMonitor] Handing the fuel readout's slot '{_resolvedSlotName}' back to a stronger monitor claimant failed; " +
+                        "the readout may stay on that screen this round; check the log at debug level for the detail.");
+                ShipSystemsBootstrap.Log?.LogDebug($"[LGUShipSystems.FuelMonitor] Displaced hand-back failed: {ex}");
             }
         }
 
@@ -417,6 +445,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                 ? _boundRenderer != null
                 : _slotBinding != null && _slotBinding.IsAlive;
             if (!due && bindingLive) return;
+            long buildStart = System.Diagnostics.Stopwatch.GetTimestamp();
             if (due) _nextRebindAt = now + RebindSeconds;
 
             string slotName = ConfiguredSlot;
@@ -426,10 +455,12 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                 if (!_loggedMissingSlot)
                 {
                     _loggedMissingSlot = true;
-                    ShipSystemsBootstrap.Log?.LogWarning(
-                        $"[LGUShipSystems.FuelMonitor] GeneralImprovements has no monitor named '{slotName}'. " +
-                        $"Available slots: {string.Join(", ", GeneralImprovementsMonitors.EnumerateScreenNames().ToArray())}. " +
-                        "The fuel monitor is standing down until the slot is corrected.");
+                    // An unresolved GI API already has its own Warning; a slot name is not the cause.
+                    if (FuelMonitorHost.MonitorApiResolved)
+                        ShipSystemsBootstrap.Log?.LogWarning(
+                            $"[LGUShipSystems.FuelMonitor] GeneralImprovements has no monitor named '{slotName}'. " +
+                            $"Available slots: {string.Join(", ", GeneralImprovementsMonitors.EnumerateScreenNames().ToArray())}. " +
+                            "The fuel monitor is standing down until the slot is corrected.");
                 }
                 ReleaseGeneralImprovementsSlot();
                 return;
@@ -454,9 +485,12 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                                _slotHostsText == wantsText;
             if (sameSurface && (wantsText || (_slotBinding != null && _slotBinding.IsAlive)))
             {
-                if (!wantsText) _slotBinding.Apply(_renderTexture, Vector2.one, Vector2.zero);
+                // A staged rig must not reach the screen before RefreshContent paints it.
+                if (!wantsText && _lastPercent >= 0) _slotBinding.Apply(_rig.Texture, Vector2.one, Vector2.zero);
                 return;
             }
+
+            if (!wantsText && !EnsureRig(slot.Renderer)) return;
 
             ReleaseGeneralImprovementsSlot();
             _boundRenderer = slot.Renderer;
@@ -466,10 +500,9 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
             if (!wantsText)
             {
-                EnsureRig();
                 _slotBinding = new GeneralImprovementsMonitorPropertyBlock(
                     slot.Renderer, slot.MaterialIndex, _ownerToken);
-                _slotBinding.Apply(_renderTexture, Vector2.one, Vector2.zero);
+                // RefreshContent publishes the texture after this binding's first render.
             }
 
             ShipSystemsBootstrap.Log?.LogInfo(
@@ -478,6 +511,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                 (wantsText
                     ? "GeneralImprovements' own text canvas."
                     : "the property-block lease."));
+            RecordBuildStage("Bind", buildStart);
         }
 
         private void ReleaseGeneralImprovementsSlot()
@@ -512,18 +546,14 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             _vanillaPanel.Teardown();
             _lastPercent = -1;
             _body = null;
-            if (_lease != null)
-            {
-                MonitorArbiter.Release(_lease);
-                _lease = null;
-            }
+            _lease.ReleaseAll();
             _standingDown = false;
         }
 
         internal void Teardown()
         {
             ReleaseEverything();
-            DestroyRig();
+            _rig.Destroy();
         }
 
         // ---- content ---------------------------------------------------------------------
@@ -546,30 +576,58 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         }
 
         /// <summary>
+        /// <see cref="BuildBody"/>, rebuilt only when one of its inputs moved. The tick
+        /// samples the readout every frame and the text is the same on nearly all of them, so an
+        /// unchanged reading costs a few compares instead of the concatenation and number
+        /// formatting. The inputs are everything the text is made of, so the output is the one
+        /// a fresh build would produce.
+        /// </summary>
+        private string CurrentBody(int percent)
+        {
+            var controller = ShipSystemsController.Instance;
+            if (controller == null) return "SHIP FUEL:\n--";
+
+            float fuel = _readout.Value;
+            float capacity = controller.FuelCapacity;
+            bool colors = FuelMonitorHost.UseMoreMonitorTextColors;
+            bool icons = FuelMonitorTankSprite.IconsAvailable;
+            if (_builtBody != null &&
+                fuel.Equals(_builtFuel) &&
+                capacity.Equals(_builtCapacity) &&
+                percent == _builtPercent &&
+                colors == _builtColors &&
+                icons == _builtIcons)
+            {
+                return _builtBody;
+            }
+
+            _builtBody = BuildBody(fuel, capacity, colors);
+            _builtFuel = fuel;
+            _builtCapacity = capacity;
+            _builtPercent = percent;
+            _builtColors = colors;
+            _builtIcons = icons;
+            return _builtBody;
+        }
+
+        /// <summary>
         /// GI's own monitor grammar: an all-caps label, a colon, a newline, then the value. It is
         /// what DOOR POWER, SHIP SCRAP, CREDITS and TOTAL DEATHS all read like, so a screen
         /// written this way is indistinguishable from one of GI's.
         /// </summary>
-        private string BuildBody(int percent)
+        private static string BuildBody(float fuel, float capacity, bool colors)
         {
-            var controller = ShipSystemsController.Instance;
-            if (controller == null) return "SHIP FUEL:\n--";
-            return "<align=center><size=85%>SHIP FUEL:</size>\n" + Colorize(FuelMonitorTankSprite.Readout(_readout.Value, controller.FuelCapacity), percent) + "</align>";
+            return "<align=center><size=85%>SHIP FUEL:</size>\n" + Colorize(FuelMonitorTankSprite.Readout(fuel, capacity), fuel, capacity, colors) + "</align>";
         }
 
         /// <summary>
-        /// The same four-step green/yellow/orange/red ladder GI paints its own deadline and
-        /// player-count values with, and suppressed by the same switch — a player who turned
-        /// GI's extra monitor colours off does not want one screen still shouting.
+        /// The droplet and quantity use the shared fuel gold above 10% and the existing red at
+        /// or below 10%. GI's extra-colour switch still leaves them plain when disabled.
         /// </summary>
-        private static string Colorize(string value, int percent)
+        private static string Colorize(string value, float fuel, float capacity, bool colors)
         {
-            if (!FuelMonitorHost.UseMoreMonitorTextColors) return value;
-            string hex =
-                percent > 25 ? "00ff00" :
-                percent > 10 ? "ffff00" :
-                percent > 0 ? "ff8800" :
-                "ff0000";
+            if (!colors) return value;
+            string hex = fuel > Mathf.Max(1f, capacity) * 0.1f ? FuelPalette.GoldHex : "ff0000";
             return "<color=#" + hex + ">" + value + "</color>";
         }
 
@@ -578,11 +636,10 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             if (_boundRenderer == null) return;
             if (!TryReadFuel(out float fill01)) return;
 
+            long renderStart = _firstBuildComplete ? 0L : System.Diagnostics.Stopwatch.GetTimestamp();
             int percent = Mathf.RoundToInt(fill01 * 100f);
-            string nextBody = BuildBody(percent);
-            if (nextBody == _body && _lastPercent >= 0) return;
-
-            string body = BuildBody(percent);
+            string body = CurrentBody(percent);
+            if (body == _body && _lastPercent >= 0) return;
 
             if (_slotHostsText)
             {
@@ -596,166 +653,68 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                 }
                 _body = body;
                 _lastPercent = percent;
+                ReportFirstRender(renderStart);
                 return;
             }
 
             if (_slotBinding == null) return;
-            EnsureRig();
-            if (_renderTexture == null || _rigText == null) return;
+            if (!EnsureRig(_boundRenderer)) return;
+            if (_rig.Texture == null || _rig.Text == null) return;
+            FuelMonitorTankSprite.Install(_rig.Text);
+            _rig.Text.text = body;
+            _rig.Render();
+            if (_lastPercent < 0)
+                _slotBinding.Apply(_rig.Texture, Vector2.one, Vector2.zero);
             _lastPercent = percent;
-            FuelMonitorTankSprite.Install(_rigText);
-            _rigText.text = body;
-            RenderNow();
             _body = body;
-        }
-
-        /// <summary>
-        /// Manual render only. The camera is <c>enabled = false</c> and the canvas is enabled
-        /// solely for the duration of this call, so the rig costs nothing on frames where the
-        /// readout has not changed.
-        /// </summary>
-        private void RenderNow()
-        {
-            if (_rigCamera == null || _canvas == null) return;
-            _canvas.enabled = true;
-            try
-            {
-                Canvas.ForceUpdateCanvases();
-                _rigText?.ForceMeshUpdate(true, true);
-                _rigCamera.Render();
-            }
-            finally
-            {
-                _canvas.enabled = false;
-            }
+            ReportFirstRender(renderStart);
         }
 
         // ---- offscreen rig (GI fallback only) --------------------------------------------
 
-        private void EnsureRig()
+        private FuelMonitorHost.Style _rigStyle;
+
+        private bool EnsureRig(MeshRenderer renderer)
         {
-            if (_rigRoot != null &&
-                _rigCamera != null &&
-                _canvas != null &&
-                _renderTexture != null &&
-                _renderTexture.IsCreated())
+            if (_rig.StagesBuilt == OffscreenTextRig.StageCount && _rig.IsBuilt && _rig.Text != null)
+                return true;
+            if (_buildStageFrame == Time.frameCount) return false;
+            if (_rig.StagesBuilt == OffscreenTextRig.StageCount || (_rig.StagesBuilt > 0 && !_rig.HasRoot))
+                _rig.Destroy();
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            string stage;
+            switch (_rig.StagesBuilt)
             {
-                return;
+                case 0:
+                    stage = "RigRoot";
+                    _rigStyle = FuelMonitorHost.ResolveStyle(renderer);
+                    _rig.BuildRoot();
+                    break;
+                case 1:
+                    stage = "RigTexture";
+                    if (!_rig.BuildTexture())
+                        throw new InvalidOperationException("Fuel monitor RenderTexture.Create() failed.");
+                    break;
+                case 2:
+                    stage = "RigCamera";
+                    _rig.BuildCamera(_rigStyle.BackgroundColor);
+                    break;
+                case 3:
+                    stage = "RigCanvas";
+                    _rig.BuildCanvas(_rigStyle.BackgroundColor);
+                    break;
+                default:
+                    stage = "RigText";
+                    _rig.BuildText(
+                        _rigStyle.Font,
+                        _rigStyle.Sprites,
+                        _rigStyle.TextColor,
+                        _rigStyle.Centered ? TextAlignmentOptions.Center : TextAlignmentOptions.TopLeft);
+                    _lastPercent = -1;
+                    break;
             }
-
-            DestroyRig();
-
-            FuelMonitorHost.Style style = FuelMonitorHost.ResolveStyle(_boundRenderer);
-
-            _rigRoot = new GameObject("Y4NGZ_FuelMonitorRig");
-            UnityEngine.Object.DontDestroyOnLoad(_rigRoot);
-            // Reuses the PowerFuel parking slot, which has been reserved and unused since the
-            // #659 removal — no new slot, so no Core change.
-            _rigRoot.transform.position = new Vector3(
-                OffscreenRigParking.SlotX(OffscreenRigSlot.PowerFuel),
-                OffscreenRigParking.ParkingHeight,
-                0f);
-
-            _renderTexture = new RenderTexture(RenderWidth, RenderHeight, 0, RenderTextureFormat.ARGB32)
-            {
-                name = "Y4NGZ_FuelMonitorRT",
-                filterMode = FilterMode.Bilinear,
-                wrapMode = TextureWrapMode.Clamp,
-                antiAliasing = 1
-            };
-            if (!_renderTexture.Create())
-            {
-                DestroyRig();
-                throw new InvalidOperationException("Fuel monitor RenderTexture.Create() failed.");
-            }
-
-            var cameraGo = new GameObject("FuelMonitorCamera");
-            cameraGo.transform.SetParent(_rigRoot.transform, false);
-            cameraGo.transform.localPosition = new Vector3(0f, 0f, -10f);
-            _rigCamera = cameraGo.AddComponent<Camera>();
-            _rigCamera.clearFlags = CameraClearFlags.SolidColor;
-            _rigCamera.backgroundColor = style.BackgroundColor;
-            _rigCamera.orthographic = true;
-            _rigCamera.orthographicSize = RenderHeight * 0.5f;
-            _rigCamera.aspect = RenderWidth / (float)RenderHeight;
-            _rigCamera.nearClipPlane = 0.1f;
-            _rigCamera.farClipPlane = 30f;
-            _rigCamera.cullingMask = 1 << 5;
-            _rigCamera.targetTexture = _renderTexture;
-            _rigCamera.enabled = false;
-
-            // Under HDRP a manually driven camera without HDAdditionalCameraData cannot
-            // resolve into its target texture and stomps the backbuffer with its clear
-            // colour instead. Same treatment the quota announcement rig uses.
-            HDAdditionalCameraData hdrp = cameraGo.AddComponent<HDAdditionalCameraData>();
-            hdrp.clearColorMode = HDAdditionalCameraData.ClearColorMode.Color;
-            hdrp.backgroundColorHDR = _rigCamera.backgroundColor;
-            hdrp.volumeLayerMask = 0;
-            Y4NGZCompany.ShipSystems.Rendering.CameraRenderProfile.ApplyProfile(
-                _rigCamera, Y4NGZCompany.ShipSystems.Rendering.CameraRenderRole.Unlit);
-
-            var canvasGo = new GameObject("FuelMonitorCanvas", typeof(RectTransform));
-            canvasGo.transform.SetParent(_rigRoot.transform, false);
-            canvasGo.layer = 5;
-            _canvas = canvasGo.AddComponent<Canvas>();
-            _canvas.renderMode = RenderMode.WorldSpace;
-            _canvas.worldCamera = _rigCamera;
-            _canvas.enabled = false;
-            RectTransform canvasRt = canvasGo.GetComponent<RectTransform>();
-            canvasRt.sizeDelta = new Vector2(RenderWidth, RenderHeight);
-
-            Image background = canvasGo.AddComponent<Image>();
-            background.color = style.BackgroundColor;
-            background.raycastTarget = false;
-
-            // One plain text block, exactly like a GI text monitor: no header rule, no gauge,
-            // no status strip. Auto-sizing stands in for GI's hand-tuned per-screen font size,
-            // which is not readable from outside its prefab.
-            var textGo = new GameObject("Readout", typeof(RectTransform));
-            textGo.transform.SetParent(canvasRt, false);
-            textGo.layer = 5;
-            _rigText = textGo.AddComponent<TextMeshProUGUI>();
-            if (style.Font != null) _rigText.font = style.Font;
-            if (style.Sprites != null) _rigText.spriteAsset = style.Sprites;
-            _rigText.color = style.TextColor;
-            _rigText.alignment = style.Centered
-                ? TextAlignmentOptions.Center
-                : TextAlignmentOptions.TopLeft;
-            _rigText.raycastTarget = false;
-            _rigText.enableWordWrapping = true;
-            _rigText.richText = true;
-            _rigText.enableAutoSizing = true;
-            _rigText.fontSizeMin = 18f;
-            _rigText.fontSizeMax = 72f;
-            _rigText.margin = new Vector4(16f, 12f, 16f, 12f);
-            _rigText.text = string.Empty;
-
-            RectTransform textRt = _rigText.rectTransform;
-            textRt.anchorMin = Vector2.zero;
-            textRt.anchorMax = Vector2.one;
-            textRt.offsetMin = Vector2.zero;
-            textRt.offsetMax = Vector2.zero;
-
-            _lastPercent = -1;
-        }
-
-
-        private void DestroyRig()
-        {
-            if (_renderTexture != null)
-            {
-                _renderTexture.Release();
-                UnityEngine.Object.Destroy(_renderTexture);
-                _renderTexture = null;
-            }
-            if (_rigRoot != null)
-            {
-                UnityEngine.Object.Destroy(_rigRoot);
-                _rigRoot = null;
-            }
-            _rigCamera = null;
-            _canvas = null;
-            _rigText = null;
+            RecordBuildStage(stage, start);
+            return false;
         }
 
         /// <summary>
@@ -764,8 +723,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         /// property-block lease, which snapshots and restores per renderer and refuses to
         /// clobber a newer owner; on the text and vanilla paths there is no hardware state to
         /// snapshot at all, only Y4NGZ-owned objects that hide themselves. Doing it here as well
-        /// would be the duelling-snapshot bug the arbiter exists to prevent. Same shape as
-        /// <c>MonitorRowSurface.SurfaceBinding</c> in its GI mode.
+        /// would be the duelling-snapshot bug the arbiter exists to prevent.
         /// </summary>
         private sealed class SurfaceBinding : IMonitorSurfaceBinding
         {

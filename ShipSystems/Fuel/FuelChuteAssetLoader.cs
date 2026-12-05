@@ -1,9 +1,10 @@
 using System;
 using System.IO;
-using BepInEx;
 using UnityEngine;
 using UnityEngine.Rendering;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Assets;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.ShipSystems.Fuel
 {
@@ -18,6 +19,16 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         internal const string FlameConsume1ClipName = "FuelChute_FlameConsume1";
         internal const string FlameConsume2ClipName = "FuelChute_FlameConsume2";
 
+        // Plugin folders probed after the DLL's own directory, in order: both Gale layout
+        // names of this package, then the Upgrades folder, where a profile that has not
+        // redeployed may still hold the payload. The plugins root comes last.
+        private static readonly string[] BundleFolderNames =
+        {
+            "Y4NGZShipSystems",
+            "y4ngz-Y4NGZShipSystems",
+            "y4ngz-Y4NGZUpgrades",
+        };
+
         private static bool _loaded;
         private static AssetBundle _bundle;
         private static GameObject _chutePrefab;
@@ -25,6 +36,24 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         private static AudioClip _hissLoopClip;
         private static AudioClip _flameConsumeClip1;
         private static AudioClip _flameConsumeClip2;
+        private static Transform _vanillaFlameSource;
+
+        /// <summary>
+        /// The load receipt's view of the chute bundle, with no load: held now (Loaded); its file
+        /// absent (Missing); its file present but the one attempt held no bundle (Failed); its file
+        /// present and not tried yet (Later).
+        /// </summary>
+        internal static BundleState ReceiptState()
+        {
+            if (_loaded && _bundle != null)
+                return BundleState.Loaded;
+
+            string path = PluginAssets.FindFile(
+                typeof(ShipSystemsBootstrap).Assembly, BundleFileName, BundleFolderNames, probePluginRoot: true);
+            if (string.IsNullOrWhiteSpace(path))
+                return BundleState.Missing;
+            return _loaded ? BundleState.Failed : BundleState.Later;
+        }
 
         internal static GameObject TryInstantiateChuteVisual(Transform parent)
         {
@@ -81,6 +110,16 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             }
         }
 
+        /// <summary>
+        /// The host's staged chute spawn calls this a frame before vanilla's
+        /// SpawnUnlockable, so the clone's Awake reuses the remembered source instead of
+        /// walking the whole ship hierarchy inside the spawn frame.
+        /// </summary>
+        internal static void WarmVanillaFlameSource()
+        {
+            FindBestVanillaFlameSource();
+        }
+
         private static Transform FindBestVanillaFlameSource()
         {
             // Verified in the installed game: HangarShip/ThrusterBackLeft/Flame (2)/ThrusterFlame.
@@ -88,11 +127,16 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             // also have flames, but are not this effect. Include inactive landed thrusters.
             Transform ship = StartOfRound.Instance?.elevatorTransform;
             if (ship == null) return null;
+            // The first match is remembered while it is still under this ship, so a
+            // ship walks its hierarchy until it has a thruster flame and not after.
+            if (_vanillaFlameSource != null && _vanillaFlameSource.IsChildOf(ship))
+                return _vanillaFlameSource;
+            _vanillaFlameSource = null;
             foreach (Transform candidate in ship.GetComponentsInChildren<Transform>(true))
                 if (candidate.name.StartsWith("ThrusterFlame", StringComparison.OrdinalIgnoreCase)
                     && !IsFuelChuteTransform(candidate) && candidate.GetComponent<SpriteRenderer>() != null
                     && candidate.GetComponent<Animator>() != null)
-                    return candidate;
+                    return _vanillaFlameSource = candidate;
             return null;
         }
 
@@ -117,10 +161,12 @@ namespace Y4NGZCompany.ShipSystems.Fuel
                 return;
 
             _loaded = true;
-            _bundle = FindLoadedBundleWithAsset(ChutePrefabName);
+            _bundle = PluginAssets.FindLoadedBundle(
+                bundle => bundle.Contains(ChutePrefabName) || BundleHasMatchingAsset(bundle, ChutePrefabName));
             if (_bundle == null)
             {
-                string bundlePath = ResolveBundlePath();
+                string bundlePath = PluginAssets.FindFile(
+                    typeof(ShipSystemsBootstrap).Assembly, BundleFileName, BundleFolderNames, probePluginRoot: true);
                 if (string.IsNullOrWhiteSpace(bundlePath))
                 {
                     ShipSystemsBootstrap.Log?.LogWarning($"[LGUShipSystems.FuelChute] Optional bundle '{BundleFileName}' was not found; using generated fallback chute visuals.");
@@ -145,69 +191,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
 
             if (_chutePrefab == null)
                 ShipSystemsBootstrap.Log?.LogWarning($"[LGUShipSystems.FuelChute] Bundle did not contain '{ChutePrefabName}'; using generated fallback chute mesh.");
-        }
-
-        private static string ResolveBundlePath()
-        {
-            string dllDir = null;
-            try
-            {
-                string assemblyLocation = typeof(ShipSystemsBootstrap).Assembly.Location;
-                if (!string.IsNullOrWhiteSpace(assemblyLocation))
-                    dllDir = Path.GetDirectoryName(assemblyLocation);
-            }
-            catch
-            {
-                dllDir = null;
-            }
-
-            string[] candidates =
-            {
-                !string.IsNullOrWhiteSpace(dllDir) ? Path.Combine(dllDir, BundleFileName) : null,
-                // #613 task 2.1: this feature ships in its own package now, so the plugin
-                // directory holding the payload is named after it. Both Gale layouts are
-                // listed for the same reason the deploy target lists both. The legacy
-                // y4ngz-Y4NGZCompany entry below stays: it is what finds the payload a
-                // pre-#613 install left behind, on a profile that has not redeployed.
-                Path.Combine(Paths.PluginPath, "Y4NGZShipSystems", BundleFileName),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZShipSystems", BundleFileName),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZCompany", BundleFileName),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZUpgrades", BundleFileName),
-                Path.Combine(Paths.PluginPath, BundleFileName)
-            };
-
-            for (int i = 0; i < candidates.Length; i++)
-            {
-                string candidate = candidates[i];
-                if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate))
-                    return candidate;
-            }
-
-            return null;
-        }
-
-        private static AssetBundle FindLoadedBundleWithAsset(string assetName)
-        {
-            if (string.IsNullOrWhiteSpace(assetName))
-                return null;
-
-            foreach (AssetBundle bundle in AssetBundle.GetAllLoadedAssetBundles())
-            {
-                if (bundle == null)
-                    continue;
-
-                try
-                {
-                    if (bundle.Contains(assetName) || BundleHasMatchingAsset(bundle, assetName))
-                        return bundle;
-                }
-                catch
-                {
-                    // Best-effort scan only; keep probing other bundles.
-                }
-            }
-
-            return null;
         }
 
         private static bool BundleHasMatchingAsset(AssetBundle bundle, string assetName)

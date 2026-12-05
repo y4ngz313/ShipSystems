@@ -2,6 +2,7 @@ using System;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.ShipSystems.Fuel;
+using Y4NGZCore.Modules.Net;
 
 namespace Y4NGZCompany.ShipSystems.Layout
 {
@@ -11,7 +12,7 @@ namespace Y4NGZCompany.ShipSystems.Layout
         {
             // Called when the landing doors start opening. The later vanilla landed
             // event is only an idempotent fallback; shipHasLanded is still false here.
-            if (!IsServer())
+            if (!NetworkRole.IsListeningServer())
                 return;
 
             ApplyReservedRouteFuelChargeOnLanding();

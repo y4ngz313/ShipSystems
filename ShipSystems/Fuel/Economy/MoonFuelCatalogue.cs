@@ -40,7 +40,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel.Economy
     }
 
     /// <summary>
-    /// #679: launch-time moon detection and the generated per-moon / per-constellation fuel
+    /// Launch-time moon detection and the generated per-moon / per-constellation fuel
     /// price surface.
     ///
     /// <para><b>When detection runs.</b> Never at plugin load - <c>StartOfRound.levels</c> does
@@ -206,14 +206,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel.Economy
             if (lookupKey.Length == 0 || Constellations.ContainsKey(lookupKey))
                 return false;
 
-            // The generated default is the legacy comma map's value when the host already wrote
-            // one there, so #679 does not silently discard a pre-existing override.
             float generatedDefault = ShipFuelConfig.DefaultEntryCost;
-            Dictionary<string, float> legacy = ShipFuelConfig.ParseFloatMap(
-                ShipSystemsBootstrap.ConstellationEntryFuelCostByName?.Value);
-            if (legacy.TryGetValue(lookupKey, out float legacyValue))
-                generatedDefault = Math.Max(0f, legacyValue);
-
             string configKey = MoonFuelConfigKeys.Sanitize(constellationName);
             ConfigEntry<float> binding = config.Bind(
                 ConstellationPriceSection,
@@ -221,8 +214,7 @@ namespace Y4NGZCompany.ShipSystems.Fuel.Economy
                 generatedDefault,
                 new ConfigDescription(
                     "Fuel spent once when crossing into the " + constellationName + " constellation. " +
-                    "Generated at launch from 'Default Constellation Entry Fee' (or from an existing " +
-                    "'Undetected Constellation Entry Fees' override for the same constellation). Editing " +
+                    "Generated at launch from 'Default Constellation Entry Fee'. Editing " +
                     "it also sets the per-moon price for every moon in the constellation that has no " +
                     "explicit price of its own, at a quarter of this number, rounded up.",
                     new AcceptableValueRange<float>(0f, 300f)));
@@ -290,16 +282,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel.Economy
                     value = Math.Max(0f, entry.Value);
                     return true;
                 }
-            }
-
-            // The legacy comma map stays authoritative for constellations that were never
-            // detected - a host running without LethalConstellations installed still has one.
-            Dictionary<string, float> legacy = ShipFuelConfig.ParseFloatMap(
-                ShipSystemsBootstrap.ConstellationEntryFuelCostByName?.Value);
-            if (legacy.TryGetValue(lookupKey, out float legacyValue))
-            {
-                value = Math.Max(0f, legacyValue);
-                return true;
             }
 
             return false;

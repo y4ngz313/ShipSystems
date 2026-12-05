@@ -10,11 +10,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             if (item == null || !ready) return FuelChuteDeposit.Wait;
             FuelLootItem loot = item.GetComponent<FuelLootItem>();
             if (loot != null) value = loot.FuelValue;
-            else
-            {
-                FuelPumpItem pump = item.GetComponent<FuelPumpItem>();
-                if (pump != null && pump.IsFilled) value = pump.FuelValue;
-            }
             if (float.IsNaN(value) || float.IsInfinity(value)) return FuelChuteDeposit.Wait;
             if (value <= 0f) return FuelChuteDeposit.RejectItem;
             if (float.IsNaN(fuel) || float.IsNaN(capacity) || float.IsInfinity(fuel) || float.IsInfinity(capacity)

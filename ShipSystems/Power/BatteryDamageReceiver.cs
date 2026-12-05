@@ -2,6 +2,7 @@ using GameNetcodeStuff;
 using HarmonyLib;
 using UnityEngine;
 using Y4NGZCompany.ShipSystems.Layout;
+using Y4NGZCore.Modules.Net;
 namespace Y4NGZCompany.ShipSystems.Power
 {
     // A single trigger on the Hittable/Enemies layer, separate from repair interaction.
@@ -27,11 +28,13 @@ namespace Y4NGZCompany.ShipSystems.Power
             if (!__instance.IsOwner) return;
             ShipSystemsController.Instance?.HitBatteryWithShotgun(shotgunPosition, shotgunForward, __instance.playerHeldBy);
         }
-        // Mines, lightning, eggs, grenades and other vanilla explosions share this entry.
+        // Vanilla mines, lightning (StormyWeather.LightningStrike), Old Bird missiles/charge stomps
+        // (RadMechAI), Easter eggs, jetpacks, cruisers and meteors use Landmine.SpawnExplosion.
+        // It never calls IHittable.Hit; the host routes each explosion to the battery here.
         [HarmonyPostfix, HarmonyPatch(typeof(Landmine), nameof(Landmine.SpawnExplosion))]
         private static void Explosion(Vector3 explosionPosition, float killRange, float damageRange, int nonLethalDamage)
         {
-            if (!ShipSystemsController.IsServerRuntime()) return;
+            if (!NetworkRole.IsServerOrNotListening()) return;
             ShipSystemsController.Instance?.HitBatteryWithExplosion(explosionPosition, killRange, damageRange, nonLethalDamage);
         }
     }

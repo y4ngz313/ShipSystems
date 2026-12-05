@@ -7,6 +7,7 @@ namespace Y4NGZCompany.ShipSystems.Layout
     {
         internal ShipFuelQuote GetFuelQuote(ShipFuelRouteRequest request, int[] constellationRouteIndexes)
         {
+            PrepareFuelCostModifier();
             if (!FuelSystemEnabled)
                 return DisabledFuelQuote();
 
@@ -36,13 +37,14 @@ namespace Y4NGZCompany.ShipSystems.Layout
             if (request.IsCompanyMoon)
                 entryCost = 0f;
 
+            FuelCostModifier?.ModifyFuelCosts(ref entryCost, ref moonCost);
+
             float reservedForSameRoute = string.Equals(_reservedFuelRouteKey, request.RouteKey, StringComparison.Ordinal)
                 ? _reservedRouteFuel
                 : 0f;
             float available = Mathf.Clamp(_fuel, 0f, FuelCapacity);
             float total = entryCost + moonCost;
             bool affordable = available + 0.001f >= total;
-            bool hasFuelSource = false; // Oil rigs are disabled; do not advertise a source.
 
             string denial = affordable
                 ? string.Empty
@@ -52,7 +54,6 @@ namespace Y4NGZCompany.ShipSystems.Layout
                 fuelSystemAvailable: true,
                 isAffordable: affordable,
                 isCurrentConstellation: currentConstellation,
-                hasFuelSource: hasFuelSource,
                 fuelAvailable: available,
                 fuelCapacity: FuelCapacity,
                 reservedFuel: reservedForSameRoute,

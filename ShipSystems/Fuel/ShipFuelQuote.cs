@@ -5,7 +5,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
         public readonly bool FuelSystemAvailable;
         public readonly bool IsAffordable;
         public readonly bool IsCurrentConstellation;
-        public readonly bool HasFuelSource;
         public readonly float FuelAvailable;
         public readonly float FuelCapacity;
         public readonly float ReservedFuel;
@@ -22,7 +21,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             bool fuelSystemAvailable,
             bool isAffordable,
             bool isCurrentConstellation,
-            bool hasFuelSource,
             float fuelAvailable,
             float fuelCapacity,
             float reservedFuel,
@@ -36,7 +34,6 @@ namespace Y4NGZCompany.ShipSystems.Fuel
             FuelSystemAvailable = fuelSystemAvailable;
             IsAffordable = isAffordable;
             IsCurrentConstellation = isCurrentConstellation;
-            HasFuelSource = hasFuelSource;
             FuelAvailable = fuelAvailable;
             FuelCapacity = fuelCapacity;
             ReservedFuel = reservedFuel;

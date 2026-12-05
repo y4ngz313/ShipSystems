@@ -11,17 +11,16 @@ namespace Y4NGZCompany.Bootstrap
 {
     internal static partial class ShipSystemsBootstrap
     {
-        // #612 task 1.4: Ship Systems' own Harmony owner id, not the shared com.y4ngz.company.
-        // While the build is monolithic Plugin.Awake still constructs the instance and passes
-        // it in; the fallback below is what this id is for after the split.
+        // Ship Systems' own Harmony owner id, not the shared com.y4ngz.company; Initialize
+        // falls back to it when Plugin.Awake passes no Harmony instance.
         internal const string PluginGuid = Y4NGZCore.Lifecycle.ModuleHarmonyIds.ShipSystems;
         internal const string PluginName = "ShipSystems";
-        internal const string PluginVersion = "0.1.9";
+        internal const string PluginVersion = Y4NGZCompany.ShipSystems.ShipSystemsPlugin.Version;
 
         internal static ManualLogSource Log { get; private set; }
 
         /// <summary>
-        /// #679: the module's own config file, kept so the launch-time moon detection can bind
+        /// The module's own config file, kept so the launch-time moon detection can bind
         /// generated per-moon and per-constellation price entries once the game's level list is
         /// final. Nothing else may bind through it after <see cref="BindConfig"/> returns.
         /// </summary>
@@ -33,78 +32,81 @@ namespace Y4NGZCompany.Bootstrap
         internal static ConfigEntry<float> FuelTankSize;
         internal static ConfigEntry<string> MoonFuelCostByTier;
         internal static ConfigEntry<float> DefaultConstellationEntryFuelCost;
-        internal static ConfigEntry<string> ConstellationEntryFuelCostByName;
         internal static ConfigEntry<string> EmergencyMoonNameContains;
         internal static ConfigEntry<float> EmergencyMoonFuelCost;
         internal static ConfigEntry<string> FuelBlacklistedMoons;
+        internal static ConfigEntry<bool> FuelOnlyTravel;
         internal static ConfigEntry<bool> ShowFuelInMoonCatalogue;
-        internal static ConfigEntry<float> FuelSourceChancePercent;
-        internal static ConfigEntry<int> FuelSourceFillCount;
-        internal static ConfigEntry<float> FuelPumpFillSeconds;
-        internal static ConfigEntry<float> FuelPumpStallChancePercent;
-        internal static ConfigEntry<float> FuelPumpFuelAmount;
-        internal static ConfigEntry<int> FuelPumpPrice;
         internal static ConfigEntry<bool> EnableFuelLootSpawnInjection;
         internal static ConfigEntry<bool> FuelMonitorEnabled;
         internal static ConfigEntry<string> FuelMonitorGeneralImprovementsSlot;
         internal static ConfigEntry<int> BatteryHitsToBreak;
-        internal static ConfigEntry<int> BatteryHitsToBreakWithPlating;
         internal static ConfigEntry<float> BatteryHitIntervalSeconds;
         internal static ConfigEntry<float> BatterySabotageRadius;
         internal static ConfigEntry<float> BatteryRestoreHoldSeconds;
         internal static ConfigEntry<float> TechnicianRepairHoldSeconds;
+        internal static ConfigEntry<float> BatteryMaxPlacementDistance;
         internal static ConfigEntry<float> BatteryDoorClosedTargetChanceMultiplier;
         internal static ConfigEntry<float> BatteryDoorClosedRetargetChancePercent;
         internal static ConfigEntry<float> BatterySabotageTargetChancePercent;
         internal static ConfigEntry<float> BatterySabotageInterruptRange;
         internal static ConfigEntry<float> BatterySabotageReleaseDistance;
+        internal static ConfigEntry<float> BatteryNoiseHearingRange;
+        internal static ConfigEntry<float> BatteryNoiseTriggerCooldown;
+        // The host's list of ship upgrades every save starts with (Ship Upgrades section).
+        internal static ConfigEntry<string> StartingUpgrades;
         private static Harmony _harmony;
 
         internal static void Initialize(ConfigFile Config, ManualLogSource Logger, Harmony harmony)
         {
             Log = Logger;
 
-            // #612 task 1.4: registered before BindConfig and before the enable check, because
-            // the pre-split host called Tick() every frame regardless of either. Tick() already
-            // self-guards on Enabled (see below), so registering unconditionally is what keeps
-            // the behaviour identical rather than merely close.
+            // Registration and item indices must agree even when peers' config values differ.
+            // The controller keeps networking alive while the host disables gameplay.
             Y4NGZCore.Lifecycle.ModuleTickRegistry.RegisterTick(
                 Y4NGZCore.Lifecycle.ModuleHarmonyIds.ShipSystems,
                 Y4NGZCore.Lifecycle.ModuleTickOrder.ShipSystems,
                 "ShipSystemsBootstrap",
                 Tick);
 
+            // Before the first Bind: each Bind saves the whole file, unbound entries included.
+            ShipSystemsConfigPrune.PruneSafely(Config);
             BindConfig(Config);
-
-            if (!Enabled.Value)
-            {
-                Log.LogInfo($"{PluginName} disabled by config.");
-                return;
-            }
 
             _harmony = harmony ?? new Harmony(PluginGuid);
             EnsureFuelRuntimePrefabsRegistered();
 
             _harmony.PatchAll(typeof(Y4NGZCompany.ShipSystems.Layout.Patches));
+            Y4NGZCompany.ShipSystems.Layout.Patches.SubscribeRoundEvents();
             MoonFuelOptionalTerminalCompatibility.Initialize(_harmony);
+            MoonsPlusFuelLabelPatch.Apply(_harmony);
+            // A no-op without LethalConstellations (soft dependency: it chainloads first).
+            ConstellationsModBridge.InstallPagePatch(_harmony);
             _harmony.PatchAll(typeof(BatterySabotagePatches));
+            _harmony.PatchAll(typeof(BatterySabotageRoutePatches));
+            _harmony.PatchAll(typeof(BatteryNoisePatches));
             _harmony.PatchAll(typeof(BatteryDamagePatches));
             _harmony.PatchAll(typeof(Y4NGZCompany.ShipSystems.Fuel.FuelChuteGrabPatch));
             _harmony.PatchAll(typeof(Y4NGZCompany.ShipSystems.Fuel.FuelScanDisplayPatch));
+            _harmony.PatchAll(typeof(BatteryFurnitureBuildModePatch));
+            _harmony.PatchAll(typeof(Y4NGZCompany.ShipSystems.Turret.TurretConsoleInputPatches));
+            _harmony.PatchAll(typeof(Y4NGZCompany.ShipSystems.Turret.TurretConsoleBuildModePatch));
+            _harmony.PatchAll(typeof(Y4NGZCompany.ShipSystems.Turret.TurretConsoleSpawnPatch));
+            _harmony.PatchAll(typeof(Y4NGZCompany.ShipSystems.Fuel.FuelChuteFurniturePatches));
+            Y4NGZCompany.ShipSystems.Fuel.FuelChuteFurniturePatches.SubscribeRoundEvents();
+            _harmony.PatchAll(typeof(Y4NGZCompany.ShipSystems.Turret.ShipTurretBlastPatches));
 
             ShipSystemsController.EnsureInstance();
 
-            // #666: the fuel flag for the Core presentation coordinator. The scope holder
-            // lives in Core now; this probe is the one feature answer the fuel owner supplies.
+            // The fuel flag for the Core presentation coordinator. The scope holder
+            // lives in Core; this probe is the one feature answer the fuel owner supplies.
             Y4NGZCore.Modules.ShipSystems.ShipPresentationScopes.FuelSystemEnabledProbe =
                 ShipSystemsController.IsFuelSystemEnabled;
 
-            // #611 task 1.3: everything another feature asks of Ship Systems — power status,
+            // Everything another feature asks of Ship Systems — power status,
             // battery-sabotage direction, the monitor-wall handoff, the ship-fuel reward — is
-            // published through Y4NGZCore from here on, so no caller resolves a type by name.
-            // Registered behind the enable flag on purpose: a disabled Ship Systems must read
-            // as absent to every consumer, and the contracts' absence defaults are exactly the
-            // behaviour a disabled module should produce.
+            // published through Y4NGZCore, so no caller resolves a type by name.
+            // Providers remain registered; their runtime answers use the host policy.
             Y4NGZCompany.ShipSystems.Layout.ShipSystemsModuleProviders.EnsureRegistered();
 
             Log.LogInfo($"{PluginName} v{PluginVersion} loaded.");
@@ -112,25 +114,26 @@ namespace Y4NGZCompany.Bootstrap
 
         internal static void Shutdown()
         {
+            Y4NGZCompany.ShipSystems.Turret.TurretFocusStockHudFallback.Shutdown();
             ShipSystemsController.Instance?.Shutdown();
         }
 
         internal static void Tick()
         {
-            if (Enabled != null && !Enabled.Value)
-                return;
-
             ShipSystemsController.EnsureInstance();
             ShipSystemsController.Instance?.Tick();
+
+            // Turret-focus HUD dim for profiles without Y4NGZUI; idle cost is one bool read.
+            Y4NGZCompany.ShipSystems.Turret.TurretFocusStockHudFallback.Tick();
         }
 
         internal static void EnsureFuelRuntimePrefabsRegistered()
         {
             SpareBatteryItemRegistry.EnsureRegistered();
-            FuelPumpRegistry.EnsureRegistered();
             FuelLootRegistry.EnsureRegistered();
-            FuelSourceSpawner.EnsureRegistered();
             FuelChuteFurnitureRegistry.EnsureRegistered();
+            BatteryFurnitureRegistry.EnsureRegistered();
+            Y4NGZCompany.ShipSystems.Turret.TurretConsoleFurnitureRegistry.EnsureRegistered();
         }
 
     }
